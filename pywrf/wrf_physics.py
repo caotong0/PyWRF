@@ -78,8 +78,10 @@ def moist_physics_prep_em(t_new, t_old, t0, rho, al, alb, \
     w1[j_start:j_end, i_start:i_end] = (z_at_w[0, j_start:j_end, i_start:i_end] - z[1, j_start:j_end, i_start:i_end]) / \
                                        (z[0, j_start:j_end, i_start:i_end] - z[1, j_start:j_end, i_start:i_end])
     w2[j_start:j_end, i_start:i_end] = 1. - w1[j_start:j_end, i_start:i_end]
-    p8w[0, j_start:j_end, i_start:i_end] = w1[j_start:j_end, i_start:i_end] * pf[0, j_start:j_end, i_start:i_end] + \
-                                           w2[j_start:j_end, i_start:i_end] * pf[1, j_start:j_end, i_start:i_end]
+    w1_bottom = w1[j_start:j_end, i_start:i_end].clone()
+    w2_bottom = w2[j_start:j_end, i_start:i_end].clone()
+    p8w[0, j_start:j_end, i_start:i_end] = w1_bottom * pf[0, j_start:j_end, i_start:i_end] + \
+                                           w2_bottom * pf[1, j_start:j_end, i_start:i_end]
     
     w1[j_start:j_end, i_start:i_end] = (z_at_w[kte-1, j_start:j_end, i_start:i_end] - z[k_end-2, j_start:j_end, i_start:i_end]) / \
                                        (z[k_end-1, j_start:j_end, i_start:i_end] - z[k_end-2, j_start:j_end, i_start:i_end])
@@ -150,6 +152,7 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
          ,ids,ide, jds,jde, kds,kde                        \
          ,ims,ime, jms,jme, kms,kme                        \
          ,its,ite, jts,jte, kts,kte):
+    nzall, nyall, nxall = th.shape
     
     qci = torch.zeros((2,nzall,nyall,nxall)).to(device)
     qrs = torch.zeros((3,nzall,nyall,nxall)).to(device)
@@ -177,15 +180,20 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
     ite = ite - 1
     jte = jte - 1
     
-    t[kts:kte, jts:jte, its:ite] = th[kts:kte, jts:jte, its:ite] * pii[kts:kte, jts:jte, its:ite]
+    th_initial = th[kts:kte, jts:jte, its:ite].clone()
+    pii_initial = pii[kts:kte, jts:jte, its:ite].clone()
+    t[kts:kte, jts:jte, its:ite] = th_initial * pii_initial
     qci[0, kts:kte, jts:jte, its:ite] = qc[kts:kte, jts:jte, its:ite] + 0.0
     qci[1, kts:kte, jts:jte, its:ite] = qi[kts:kte, jts:jte, its:ite] + 0.0
     qrs[0, kts:kte, jts:jte, its:ite] = qr[kts:kte, jts:jte, its:ite] + 0.0
     qrs[1, kts:kte, jts:jte, its:ite] = qs[kts:kte, jts:jte, its:ite] + 0.0
     qrs[2, kts:kte, jts:jte, its:ite] = qg[kts:kte, jts:jte, its:ite] + 0.0
     
-    qci[qci<0.] = 0.
-    qrs[qrs<0.] = 0.
+    # Keep the initialized hydrometeor state immutable for autograd.  The
+    # microphysics updates qci/qrs in place later, so clamping a view of those
+    # same tensors would invalidate MaximumBackward's saved input.
+    qci = torch.clamp_min(qci, 0.0)
+    qrs = torch.clamp_min(qrs, 0.0)
     #print("in wsm6 qci4:",qci[1,2,160,12])
     # wsm6
     cpmcal = lambda x: torch.where(x >= qmin, cpv * x + (1 - x) * cpd, cpd * (1 - qmin) + cpv * qmin)
@@ -202,10 +210,8 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
     idim = ite-its  # no need to +1
     kdim = kte-kts  # no need to +1
     
-    qci[:, kts:kte, jts:jte, its:ite] = torch.maximum(qci[:, kts:kte, jts:jte, its:ite],torch.tensor(0.0))
-    qrs[:, kts:kte, jts:jte, its:ite] = torch.maximum(qrs[:, kts:kte, jts:jte, its:ite],torch.tensor(0.0))
-    
-    cpm[kts:kte, jts:jte, its:ite] = cpmcal(q[kts:kte, jts:jte, its:ite])
+    q_initial = q[kts:kte, jts:jte, its:ite].clone()
+    cpm[kts:kte, jts:jte, its:ite] = cpmcal(q_initial)
     xl[kts:kte, jts:jte, its:ite] = xlcal(t[kts:kte, jts:jte, its:ite])
     
     delz_tmp[kts:kte, jts:jte, its:ite] = delz[kts:kte, jts:jte, its:ite] + 0.0
@@ -223,7 +229,7 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
     tstepsnow[jts:jte, its:ite] = 0.0
     tstepgraup[jts:jte, its:ite] = 0.0
        
-    loops = max(delt / dtcldcr, 1)
+    loops = max(int(delt / dtcldcr + 0.5), 1)
     dtcld = 1.0 *delt / loops
     if delt <= dtcldcr:
         dtcld = delt + 0.0
@@ -254,31 +260,35 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         xai=-dldti/rv
         xbi=xai+hsub/(rv*ttp)
         
-        tr[kts:kte, jts:jte, its:ite] = ttp / t[kts:kte, jts:jte, its:ite]
-        qstmp[0, kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xa) * torch.exp(xb * (1. - tr[kts:kte, jts:jte, its:ite]))
-        qstmp[0, kts:kte, jts:jte, its:ite] = torch.minimum(qstmp[0,kts:kte, jts:jte, its:ite] , 
-                                                         0.99 * p[kts:kte, jts:jte, its:ite])
-        qstmp[0, kts:kte, jts:jte, its:ite] = ep2 * qstmp[0, kts:kte, jts:jte, its:ite] / \
-              (p[kts:kte, jts:jte, its:ite] - qstmp[0, kts:kte, jts:jte, its:ite])
-        qstmp[0, kts:kte, jts:jte, its:ite] = torch.maximum(qstmp[0, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
+        state_slice = (slice(kts, kte), slice(jts, jte), slice(its, ite))
+        t_for_sat = t[state_slice].clone()
+        p_for_sat = p[state_slice]
+        q_for_rh = q[state_slice].clone()
+        tr_value = ttp / t_for_sat
+        qstmp_liquid = psat * torch.exp(torch.log(tr_value) * xa) * torch.exp(
+            xb * (1. - tr_value)
+        )
+        qstmp_liquid = torch.minimum(qstmp_liquid, 0.99 * p_for_sat)
+        qstmp_liquid = ep2 * qstmp_liquid / (p_for_sat - qstmp_liquid)
+        qstmp_liquid = torch.maximum(qstmp_liquid, torch.tensor(qmin))
         
-        rh[0, kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite] / 
-                                                         qstmp[0, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
+        rh[0, kts:kte, jts:jte, its:ite] = torch.maximum(
+            q_for_rh / qstmp_liquid, torch.tensor(qmin)
+        )
         
-        wsmtmp0[kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xai) * torch.exp(xbi * (1. - tr[kts:kte, jts:jte, its:ite]))
-        wsmtmp1[kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xa) * torch.exp(xb * (1. - tr[kts:kte, jts:jte, its:ite]))
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.where(t[kts:kte, jts:jte, its:ite] < ttp, 
-                        wsmtmp0[kts:kte, jts:jte, its:ite], wsmtmp1[kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.minimum(qstmp[1, kts:kte, jts:jte, its:ite], 
-                                                         0.99 * p[kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] =  ep2 * qstmp[1, kts:kte, jts:jte, its:ite] / \
-              (p[kts:kte, jts:jte, its:ite] - qstmp[1, kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.maximum(qstmp[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
-        rh[1, kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite] / 
-                                                         qstmp[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
+        ice_sat = psat * torch.exp(torch.log(tr_value) * xai) * torch.exp(
+            xbi * (1. - tr_value)
+        )
+        water_sat = psat * torch.exp(torch.log(tr_value) * xa) * torch.exp(
+            xb * (1. - tr_value)
+        )
+        qstmp_mixed = torch.where(t_for_sat < ttp, ice_sat, water_sat)
+        qstmp_mixed = torch.minimum(qstmp_mixed, 0.99 * p_for_sat)
+        qstmp_mixed = ep2 * qstmp_mixed / (p_for_sat - qstmp_mixed)
+        qstmp_mixed = torch.maximum(qstmp_mixed, torch.tensor(qmin))
+        rh[1, kts:kte, jts:jte, its:ite] = torch.maximum(
+            q_for_rh / qstmp_mixed, torch.tensor(qmin)
+        )
         
         prevp = torch.zeros((nzall,nyall,nxall)).to(device)
         psdep = torch.zeros((nzall,nyall,nxall)).to(device)
@@ -298,15 +308,12 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         pgaci = torch.zeros((nzall,nyall,nxall)).to(device)
         pgacr = torch.zeros((nzall,nyall,nxall)).to(device)
         pgacs = torch.zeros((nzall,nyall,nxall)).to(device)
-        pigen = torch.zeros((nzall,nyall,nxall)).to(device)
         pidep = torch.zeros((nzall,nyall,nxall)).to(device)
         pcond = torch.zeros((nzall,nyall,nxall)).to(device)
         psmlt = torch.zeros((nzall,nyall,nxall)).to(device)
         pgmlt = torch.zeros((nzall,nyall,nxall)).to(device)
         pseml = torch.zeros((nzall,nyall,nxall)).to(device)
         pgeml = torch.zeros((nzall,nyall,nxall)).to(device)
-        psevp = torch.zeros((nzall,nyall,nxall)).to(device)
-        pgevp = torch.zeros((nzall,nyall,nxall)).to(device)
         fall = torch.zeros((3,nzall,nyall,nxall)).to(device)
         fallc = torch.zeros((nzall,nyall,nxall)).to(device)
         work2 = torch.zeros((nzall,nyall,nxall)).to(device)
@@ -333,35 +340,57 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         denqrs3 = torch.zeros((nzall,nyall,nxall)).to(device)
                 
         # Ni: ice crystal number concentraiton
-        temp[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * \
-                                           torch.maximum(qci[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
-        temp[kts:kte, jts:jte, its:ite] = temp[kts:kte, jts:jte, its:ite] ** 0.75
+        temp_value = den[kts:kte, jts:jte, its:ite] * \
+                     torch.maximum(
+                         qci[1, kts:kte, jts:jte, its:ite].clone(),
+                         torch.tensor(qmin))
+        temp_value = temp_value ** 0.75
         xni[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(
-                     5.387e7 * temp[kts:kte, jts:jte, its:ite], torch.tensor(1.e3)), torch.tensor(1.e6))
+                     5.387e7 * temp_value, torch.tensor(1.e3)), torch.tensor(1.e6))
         # compute the fallout term:
         # first, vertical terminal velosity for minor loops
         qrs_tmp[0:3, kts:kte, jts:jte, its:ite] = qrs[0:3, kts:kte, jts:jte, its:ite] + 0.0
         rslope,rslopeb,rslope2,rslope3,work1 = slope_wsm6(qrs_tmp,den_tmp,denfac,t,
-                    rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte)
+                                                         rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte,jts,jte)
+
+        qr_before_fall = qrs[0, kts:kte, jts:jte, its:ite].clone()
+        qs_before_fall = qrs[1, kts:kte, jts:jte, its:ite].clone()
+        qg_before_fall = qrs[2, kts:kte, jts:jte, its:ite].clone()
+        rain_active = qr_before_fall > 0.0
+        snow_active = qs_before_fall > 1.0e-15
+        graup_active = qg_before_fall > 1.0e-15
+
+        workr = workr.clone()
+        worka = worka.clone()
+        rain_speed = torch.where(
+            rain_active, work1[0, kts:kte, jts:jte, its:ite].clone(), 0.0)
+        snow_speed = torch.where(
+            snow_active, work1[1, kts:kte, jts:jte, its:ite].clone(), 0.0)
+        graup_speed = torch.where(
+            graup_active, work1[2, kts:kte, jts:jte, its:ite].clone(), 0.0)
+        qs_for_fall = torch.where(snow_active, qs_before_fall, 0.0)
+        qg_for_fall = torch.where(graup_active, qg_before_fall, 0.0)
+        qsum_value = qs_for_fall + qg_for_fall
+        combined_active = qsum_value > 1.0e-15
+        safe_qsum = torch.where(
+            combined_active, qsum_value, torch.ones_like(qsum_value))
+
+        workr[kts:kte, jts:jte, its:ite] = rain_speed
+        worka[kts:kte, jts:jte, its:ite] = torch.where(
+            combined_active,
+            (snow_speed * qs_for_fall + graup_speed * qg_for_fall) / safe_qsum,
+            0.0)
+        qsum[kts:kte, jts:jte, its:ite] = torch.maximum(
+            qsum_value, torch.tensor(1.e-15))
+        denqrs1[kts:kte, jts:jte, its:ite] = (
+            den[kts:kte, jts:jte, its:ite] * qr_before_fall)
+        denqrs2[kts:kte, jts:jte, its:ite] = (
+            den[kts:kte, jts:jte, its:ite] * qs_before_fall)
+        denqrs3[kts:kte, jts:jte, its:ite] = (
+            den[kts:kte, jts:jte, its:ite] * qg_before_fall)
+        delqrs1, denqrs1 = nislfv_rain_plm(kdim,den_tmp,denfac,t,delz_tmp,workr,denqrs1,delqrs1,dtcld,1,1,jts,jte)
         
-        workr[kts:kte, jts:jte, its:ite] = work1[0, kts:kte, jts:jte, its:ite]
-        qsum[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[1, kts:kte, jts:jte, its:ite] +
-                    qrs[2,kts:kte, jts:jte, its:ite], torch.tensor(1.e-15))
-        worka[kts:kte, jts:jte, its:ite] = torch.where(qsum[kts:kte, jts:jte, its:ite] > 1.e-15, 
-                    (work1[1, kts:kte, jts:jte, its:ite] * qrs[1, kts:kte, jts:jte, its:ite] + 
-                     work1[2, kts:kte, jts:jte, its:ite] * qrs[2, kts:kte, jts:jte, its:ite]) / 
-                     qsum[kts:kte, jts:jte, its:ite], 0.)
-        denqrs1[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * \
-                    qrs[0, kts:kte, jts:jte, its:ite]
-        denqrs2[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * \
-                    qrs[1, kts:kte, jts:jte, its:ite]
-        denqrs3[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * \
-                    qrs[2, kts:kte, jts:jte, its:ite]
-        workr[kts:kte, jts:jte, its:ite] = torch.where(qrs[0, kts:kte, jts:jte, its:ite] <= 0.0,
-                    0.0, workr[kts:kte, jts:jte, its:ite])
-        delqrs1, denqrs1 = nislfv_rain_plm(kdim,den_tmp,denfac,t,delz_tmp,workr,denqrs1,delqrs1,dtcld,1,1)
-        
-        delqrs2, delqrs3, denqrs2, denqrs3 = nislfv_rain_plm6(kdim,den_tmp,denfac,t,delz_tmp,worka,denqrs2,denqrs3,delqrs2,delqrs3,dtcld,1,1)
+        delqrs2, delqrs3, denqrs2, denqrs3 = nislfv_rain_plm6(kdim,den_tmp,denfac,t,delz_tmp,worka,denqrs2,denqrs3,delqrs2,delqrs3,dtcld,1,1,jts,jte)
         
         qrs[0, kts:kte, jts:jte, its:ite] = torch.maximum(denqrs1[kts:kte, jts:jte, its:ite] / 
                     den[kts:kte, jts:jte, its:ite], torch.tensor(0))
@@ -384,7 +413,7 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         qrs_tmp[0:3, kts:kte, jts:jte, its:ite] = qrs[0:3, kts:kte, jts:jte, its:ite] + 0.0
         
         rslope,rslopeb,rslope2,rslope3,work1 = slope_wsm6(qrs_tmp,den_tmp,denfac,t,
-                    rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte)
+                                                         rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte,jts,jte)
         
         mstep_e = mstep.repeat(nzall,1,1)
         #for k in range(kte-1,kts-1,-1):
@@ -394,69 +423,123 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                 (alpha * supcol[kts:kte, jts:jte, its:ite]), torch.tensor(n0smax/n0s)), torch.tensor(1))
         # psmlt: melting of snow
         condition = t[kts:kte, jts:jte, its:ite] > t0c
-        worktmp[kts:kte, jts:jte, its:ite] = venfac(p[kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite], 
+        t_for_ventilation = t[kts:kte, jts:jte, its:ite].clone()
+        worktmp[kts:kte, jts:jte, its:ite] = venfac(p[kts:kte, jts:jte, its:ite], t_for_ventilation,
                                             den[kts:kte, jts:jte, its:ite])
         work2[kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], 
                                                  work2[kts:kte, jts:jte, its:ite])
         
         condition2 = qrs[1, kts:kte, jts:jte, its:ite] > 0.
         condition2 = condition2 & condition
-        coeres[kts:kte, jts:jte, its:ite] = torch.where(condition2, rslope2[1, kts:kte, jts:jte, its:ite] * 
-                (rslope[1, kts:kte, jts:jte, its:ite] * rslopeb[1, kts:kte, jts:jte, its:ite]) ** 0.5, 
+        t_before_psmlt = t[kts:kte, jts:jte, its:ite].clone()
+        qr_before_psmlt = qrs[0, kts:kte, jts:jte, its:ite].clone()
+        qs_before_psmlt = qrs[1, kts:kte, jts:jte, its:ite].clone()
+        rslope_s = rslope[1, kts:kte, jts:jte, its:ite].clone()
+        rslope2_s = rslope2[1, kts:kte, jts:jte, its:ite].clone()
+        rslopeb_s = rslopeb[1, kts:kte, jts:jte, its:ite].clone()
+        work2_before_psmlt = work2[kts:kte, jts:jte, its:ite].clone()
+        n0sfac_before_psmlt = n0sfac[kts:kte, jts:jte, its:ite].clone()
+        coeres[kts:kte, jts:jte, its:ite] = torch.where(condition2, rslope2_s *
+                (rslope_s * rslopeb_s) ** 0.5,
                 coeres[kts:kte, jts:jte, its:ite])
-        psmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, xka(t[kts:kte, jts:jte, its:ite], 
-                den[kts:kte, jts:jte, its:ite]) / xlf * (t0c - t[kts:kte, jts:jte, its:ite]) * pi / 2. * 
-                n0sfac[kts:kte, jts:jte, its:ite] * (precs1 * rslope2[1, kts:kte, jts:jte, its:ite] + 
-                precs2 * work2[kts:kte, jts:jte, its:ite] * coeres[kts:kte, jts:jte, its:ite]) / 
+        coeres_s = coeres[kts:kte, jts:jte, its:ite].clone()
+        psmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, xka(t_before_psmlt,
+                den[kts:kte, jts:jte, its:ite]) / xlf * (t0c - t_before_psmlt) * pi / 2. *
+                n0sfac_before_psmlt * (precs1 * rslope2_s +
+                precs2 * work2_before_psmlt * coeres_s) /
                 den[kts:kte, jts:jte, its:ite], psmlt[kts:kte, jts:jte, its:ite])
+        psmlt_value = psmlt[kts:kte, jts:jte, its:ite].clone()
         psmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.minimum(torch.maximum(
-                psmlt[kts:kte, jts:jte, its:ite] * dtcld / mstep_e[kts:kte, jts:jte, its:ite], 
-                -qrs[1, kts:kte, jts:jte, its:ite] / mstep_e[kts:kte, jts:jte, its:ite]), torch.tensor(0)), 
-                psmlt[kts:kte, jts:jte, its:ite])
-        qrs[1, kts:kte, jts:jte, its:ite] = torch.where(condition2, qrs[1, kts:kte, jts:jte, its:ite] + 
-                psmlt[kts:kte, jts:jte, its:ite], qrs[1, kts:kte, jts:jte, its:ite])
+                psmlt_value * dtcld / mstep_e[kts:kte, jts:jte, its:ite],
+                -qs_before_psmlt / mstep_e[kts:kte, jts:jte, its:ite]), torch.tensor(0)),
+                psmlt_value)
+        psmlt_value = psmlt[kts:kte, jts:jte, its:ite].clone()
+        qrs[1, kts:kte, jts:jte, its:ite] = torch.where(
+                condition2, qs_before_psmlt + psmlt_value,
+                qs_before_psmlt)
         
-        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(condition2, qrs[0, kts:kte, jts:jte, its:ite] - 
-                psmlt[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite])
+        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(
+                condition2, qr_before_psmlt - psmlt_value,
+                qr_before_psmlt)
         
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition2, t[kts:kte, jts:jte, its:ite] + 
-                xlf / cpm[kts:kte, jts:jte, its:ite] * psmlt[kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite])
+        t[kts:kte, jts:jte, its:ite] = torch.where(
+                condition2,
+                t_before_psmlt + xlf / cpm[kts:kte, jts:jte, its:ite].clone() * psmlt_value,
+                t_before_psmlt)
         
         # pgmlt: melting of graupel
         condition2 = qrs[2, kts:kte, jts:jte, its:ite] > 0.
         condition2 = condition2 & condition
+        t_before_pgmlt = t[kts:kte, jts:jte, its:ite].clone()
+        qr_before_pgmlt = qrs[0, kts:kte, jts:jte, its:ite].clone()
+        qg_before_pgmlt = qrs[2, kts:kte, jts:jte, its:ite].clone()
+        rslope_g = rslope[2, kts:kte, jts:jte, its:ite].clone()
+        rslope2_g = rslope2[2, kts:kte, jts:jte, its:ite].clone()
+        rslopeb_g = rslopeb[2, kts:kte, jts:jte, its:ite].clone()
+        work2_before_pgmlt = work2[kts:kte, jts:jte, its:ite].clone()
         coeres[:,:,:] = 0.
-        coeres[kts:kte, jts:jte, its:ite] = torch.where(condition2, rslope2[2, kts:kte, jts:jte, its:ite] * 
-                (rslope[2, kts:kte, jts:jte, its:ite] * rslopeb[2, kts:kte, jts:jte, its:ite]) ** 0.5, 
+        coeres[kts:kte, jts:jte, its:ite] = torch.where(condition2, rslope2_g * 
+                (rslope_g * rslopeb_g) ** 0.5,
                 coeres[kts:kte, jts:jte, its:ite])
-        pgmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, xka(t[kts:kte, jts:jte, its:ite], 
-                den[kts:kte, jts:jte, its:ite]) / xlf * (t0c - t[kts:kte, jts:jte, its:ite]) * 
-                (precg1 * rslope2[2, kts:kte, jts:jte, its:ite] + 
-                 precg2 * work2[kts:kte, jts:jte, its:ite] * coeres[kts:kte, jts:jte, its:ite]) / 
+        coeres_g = coeres[kts:kte, jts:jte, its:ite].clone()
+        pgmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, xka(t_before_pgmlt,
+                den[kts:kte, jts:jte, its:ite]) / xlf * (t0c - t_before_pgmlt) *
+                (precg1 * rslope2_g +
+                 precg2 * work2_before_pgmlt * coeres_g) /
                 den[kts:kte, jts:jte, its:ite], pgmlt[kts:kte, jts:jte, its:ite])
+        pgmlt_value = pgmlt[kts:kte, jts:jte, its:ite].clone()
         pgmlt[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.minimum(torch.maximum(
-                pgmlt[kts:kte, jts:jte, its:ite] * dtcld / mstep_e[kts:kte, jts:jte, its:ite], 
-                -qrs[2, kts:kte, jts:jte, its:ite] / mstep_e[kts:kte, jts:jte, its:ite]), torch.tensor(0)), 
-                pgmlt[kts:kte, jts:jte, its:ite])
+                pgmlt_value * dtcld / mstep_e[kts:kte, jts:jte, its:ite],
+                -qg_before_pgmlt / mstep_e[kts:kte, jts:jte, its:ite]), torch.tensor(0)),
+                pgmlt_value)
+        pgmlt_value = pgmlt[kts:kte, jts:jte, its:ite].clone()
         
-        qrs[2, kts:kte, jts:jte, its:ite] = torch.where(condition2, qrs[2, kts:kte, jts:jte, its:ite] + 
-                pgmlt[kts:kte, jts:jte, its:ite], qrs[2, kts:kte, jts:jte, its:ite])
+        qrs[2, kts:kte, jts:jte, its:ite] = torch.where(
+                condition2, qg_before_pgmlt + pgmlt_value,
+                qg_before_pgmlt)
         
-        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(condition2, qrs[0, kts:kte, jts:jte, its:ite] - 
-                pgmlt[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite])
+        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(
+                condition2, qr_before_pgmlt - pgmlt_value,
+                qr_before_pgmlt)
         
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition2, t[kts:kte, jts:jte, its:ite] + 
-                xlf / cpm[kts:kte, jts:jte, its:ite] * pgmlt[kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite])
+        t[kts:kte, jts:jte, its:ite] = torch.where(
+                condition2,
+                t_before_pgmlt + xlf / cpm[kts:kte, jts:jte, its:ite].clone() * pgmlt_value,
+                t_before_pgmlt)
         
         # Vice: fallout of ice crystal
         condition = qci[1, kts:kte, jts:jte, its:ite] <= 0.
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(torch.minimum(dicon * (den[kts:kte, jts:jte, its:ite] * 
-                qci[1, kts:kte, jts:jte, its:ite] / xni[kts:kte, jts:jte, its:ite]) ** 0.5, torch.tensor(dimax)), torch.tensor(1.e-25))
-        worktmp[kts:kte, jts:jte, its:ite] = 1.49e4*torch.exp(torch.log(worktmp[kts:kte, jts:jte, its:ite]) * 1.31)
-        work1c[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(0), worktmp[kts:kte, jts:jte, its:ite])
-        denqci[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * qci[1, kts:kte, jts:jte, its:ite]
+        ice_mass_ratio = (
+            den[kts:kte, jts:jte, its:ite]
+            * qci[1, kts:kte, jts:jte, its:ite].clone()
+            / xni[kts:kte, jts:jte, its:ite].clone()
+        )
+        valid_ice_mass_ratio = torch.logical_and(~condition, ice_mass_ratio > 0.)
+        safe_ice_mass_ratio = torch.where(
+            valid_ice_mass_ratio, ice_mass_ratio, torch.ones_like(ice_mass_ratio)
+        )
+        computed_ice_fall_diameter = torch.maximum(
+            torch.minimum(
+                dicon * torch.sqrt(safe_ice_mass_ratio), torch.tensor(dimax)
+            ),
+            torch.tensor(1.e-25),
+        )
+        ice_fall_diameter = torch.where(
+            valid_ice_mass_ratio,
+            computed_ice_fall_diameter,
+            torch.full_like(computed_ice_fall_diameter, 1.e-25),
+        )
+        ice_fall_speed = 1.49e4 * torch.exp(
+            torch.log(ice_fall_diameter) * 1.31
+        )
+        work1c[kts:kte, jts:jte, its:ite] = torch.where(
+            condition, torch.tensor(0), ice_fall_speed
+        )
+        denqci[kts:kte, jts:jte, its:ite] = (
+                den[kts:kte, jts:jte, its:ite]
+                * qci[1, kts:kte, jts:jte, its:ite].clone())
         
-        delqi, denqci = nislfv_rain_plm(kdim,den_tmp,denfac,t,delz_tmp,work1c,denqci,delqi,dtcld,1,0)
+        delqi, denqci = nislfv_rain_plm(kdim,den_tmp,denfac,t,delz_tmp,work1c,denqci,delqi,dtcld,1,0,jts,jte)
         #print("in wsm6 qci4",denfac[2,160,12],t[2,160,12],delz_tmp[2,160,12],qci[1,:,160,12],delqi[160,12],xni[:,160,12],den[:,160,12])
         qci[1, kts:kte, jts:jte, its:ite] = torch.maximum(denqci[kts:kte, jts:jte, its:ite] / 
                                                           den[kts:kte, jts:jte, its:ite], torch.tensor(0))
@@ -517,38 +600,44 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                                            (rainncv[jts:jte, its:ite] + 1.e-12), sr[jts:jte, its:ite])
         # pimlt
         supcol[kts:kte, jts:jte, its:ite] = t0c - t[kts:kte, jts:jte, its:ite]
-        xlf3[kts:kte, jts:jte, its:ite] = xls - xl[kts:kte, jts:jte, its:ite]
+        xlf3 = torch.where(supcol < 0., torch.full_like(supcol, xlf0), xls - xl)
         condition = supcol[kts:kte, jts:jte, its:ite] < 0.
         condition1 = qci[1, kts:kte, jts:jte, its:ite] > 0.
         condition = condition & condition1
-        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, qci[0, kts:kte, jts:jte, its:ite] + 
-                            qci[1, kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite])
+        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, qci[0, kts:kte, jts:jte, its:ite].clone() + 
+                            qci[1, kts:kte, jts:jte, its:ite].clone(), qci[0, kts:kte, jts:jte, its:ite].clone())
         
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite] - xlf3[kts:kte, jts:jte, its:ite] /
-                            cpm[kts:kte, jts:jte, its:ite] * qci[1, kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite])
+        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite].clone() - xlf3[kts:kte, jts:jte, its:ite].clone() /
+                            cpm[kts:kte, jts:jte, its:ite].clone() * qci[1, kts:kte, jts:jte, its:ite].clone(), t[kts:kte, jts:jte, its:ite].clone())
         
-        qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(0), qci[1, kts:kte, jts:jte, its:ite])
+        qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(0), qci[1, kts:kte, jts:jte, its:ite].clone())
         # pihmf
         condition = supcol[kts:kte, jts:jte, its:ite] > 40.
         condition1 = qci[0, kts:kte, jts:jte, its:ite] > 0.
         condition = condition & condition1
         #print("in wsm6 qci2:",qci[1,2,160,12],qci[0,2,160,12])
-        qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, qci[1, kts:kte, jts:jte, its:ite] + 
-                            qci[0,kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite])
+        qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, qci[1, kts:kte, jts:jte, its:ite].clone() + 
+                            qci[0,kts:kte, jts:jte, its:ite].clone(), qci[1, kts:kte, jts:jte, its:ite].clone())
         
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite] + xlf3[kts:kte, jts:jte, its:ite] /
-                            cpm[kts:kte, jts:jte, its:ite] * qci[0, kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite])
+        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite].clone() + xlf3[kts:kte, jts:jte, its:ite].clone() /
+                            cpm[kts:kte, jts:jte, its:ite].clone() * qci[0, kts:kte, jts:jte, its:ite].clone(), t[kts:kte, jts:jte, its:ite].clone())
         
-        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(0), qci[0, kts:kte, jts:jte, its:ite])
+        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(0), qci[0, kts:kte, jts:jte, its:ite].clone())
         
         # pihtf
         condition = supcol[kts:kte, jts:jte, its:ite] > 0.
         condition1 = qci[0, kts:kte, jts:jte, its:ite] > qmin
         condition = condition & condition1
+        supcol_before_freezing = supcol[
+            kts:kte, jts:jte, its:ite
+        ].clone()
+        cloud_water_before_freezing = qci[
+            0, kts:kte, jts:jte, its:ite
+        ].clone()
         pfrzdtc[kts:kte, jts:jte, its:ite] = torch.minimum(pfrz1 * (torch.exp(pfrz2 * 
-                            torch.minimum(supcol[kts:kte, jts:jte, its:ite], torch.tensor(50.))) - 1.) * 
-                            den[kts:kte, jts:jte, its:ite] / denr / xncr * qci[0, kts:kte, jts:jte, its:ite] * 
-                            qci[0, kts:kte, jts:jte, its:ite] * dtcld, qci[0, kts:kte, jts:jte, its:ite])
+                            torch.minimum(supcol_before_freezing, torch.tensor(50.))) - 1.) * 
+                            den[kts:kte, jts:jte, its:ite] / denr / xncr * cloud_water_before_freezing * 
+                            cloud_water_before_freezing * dtcld, cloud_water_before_freezing)
         #print("in wsm6 qci1:",qci[1,2,160,12],pfrzdtc[2,160,12])
         qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, qci[1, kts:kte, jts:jte, its:ite] + 
                             pfrzdtc[kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite])
@@ -562,10 +651,11 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         condition = supcol[kts:kte, jts:jte, its:ite] > 0.
         condition1 = qrs[0, kts:kte, jts:jte, its:ite] > 0.
         condition = condition & condition1
+        rain_before_freezing = qrs[0, kts:kte, jts:jte, its:ite].clone()
         pfrzdtr[kts:kte, jts:jte, its:ite] = torch.minimum(20. * pi * pi * pfrz1 * n0r * denr / den[kts:kte, jts:jte, its:ite] *
-                            (torch.exp(pfrz2 * torch.minimum(supcol[kts:kte, jts:jte, its:ite], torch.tensor(50.))) - 1.) * 
+                            (torch.exp(pfrz2 * torch.minimum(supcol_before_freezing, torch.tensor(50.))) - 1.) * 
                             rslope3[0, kts:kte, jts:jte, its:ite] * rslope3[0, kts:kte, jts:jte, its:ite] * 
-                            rslope[0, kts:kte, jts:jte, its:ite] * dtcld, qrs[0, kts:kte, jts:jte, its:ite])
+                            rslope[0, kts:kte, jts:jte, its:ite] * dtcld, rain_before_freezing)
         qrs[2, kts:kte, jts:jte, its:ite] = torch.where(condition, qrs[2, kts:kte, jts:jte, its:ite] + 
                             pfrzdtr[kts:kte, jts:jte, its:ite], qrs[2, kts:kte, jts:jte, its:ite])
         
@@ -579,25 +669,25 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         qrs_tmp[0:3, kts:kte, jts:jte, its:ite] = qrs[0:3, kts:kte, jts:jte, its:ite] + 0.0
         
         rslope,rslopeb,rslope2,rslope3,work1 = slope_wsm6(qrs_tmp,den_tmp,denfac,t,
-                    rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte)
+                                                         rslope,rslopeb,rslope2,rslope3,work1,its,ite,kts,kte,jts,jte)
         
         work1[0, kts:kte, jts:jte, its:ite] = diffac(xl[kts:kte, jts:jte, its:ite], p[kts:kte, jts:jte, its:ite], 
                                                      t[kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite], 
-                                                     qstmp[0, kts:kte, jts:jte, its:ite])
+                                                     qstmp_liquid)
         work1[1, kts:kte, jts:jte, its:ite] = diffac(xls, p[kts:kte, jts:jte, its:ite], 
                                                      t[kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite], 
-                                                     qstmp[1, kts:kte, jts:jte, its:ite])
+                                                     qstmp_mixed)
         work2[kts:kte, jts:jte, its:ite] = venfac(p[kts:kte, jts:jte, its:ite], t[kts:kte, jts:jte, its:ite],
                                                   den[kts:kte, jts:jte, its:ite])
         
         # warm rain processes
-        supsat[kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite], torch.tensor(qmin)) - qstmp[0, kts:kte, jts:jte, its:ite]
+        supsat[kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite], torch.tensor(qmin)) - qstmp_liquid
         
         # praut: auto conversion from cloud to rain
         condition = qci[0, kts:kte, jts:jte, its:ite] > qc0
         praut[kts:kte, jts:jte, its:ite] = qck1 * qci[0, kts:kte, jts:jte, its:ite] ** (7./3.)
         
-        praut[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.minimum(praut[kts:kte, jts:jte, its:ite], 
+        praut[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.minimum(praut[kts:kte, jts:jte, its:ite].clone(), 
                     qci[0, kts:kte, jts:jte, its:ite] / dtcld), torch.tensor(0))
         
         # pracw: accretion of cloud water by rain
@@ -606,45 +696,80 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         condition = condition & condition1
         pracw[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.minimum(pacrr * rslope3[0, kts:kte, jts:jte, its:ite] * 
                     rslopeb[0, kts:kte, jts:jte, its:ite] * qci[0, kts:kte, jts:jte, its:ite] * 
-                    denfac[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite] / dtcld), pracw[kts:kte, jts:jte, its:ite])
+                    denfac[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite] / dtcld), pracw[kts:kte, jts:jte, its:ite].clone())
         # prevp: evaporation/condensation rate of rain
         condition = qrs[0, kts:kte, jts:jte, its:ite] > 0.
-        coeres[kts:kte, jts:jte, its:ite] = rslope2[0, kts:kte, jts:jte, its:ite] * (
-                    rslope[0, kts:kte, jts:jte, its:ite] * rslopeb[0, kts:kte, jts:jte, its:ite]) ** 0.5
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition, (rh[0, kts:kte, jts:jte, its:ite] - 1.) * (precr1 * rslope2[0, kts:kte, jts:jte, its:ite] +
-                    precr2 * work2[kts:kte, jts:jte, its:ite] * coeres[kts:kte, jts:jte, its:ite]) / work1[0, kts:kte, jts:jte, its:ite], prevp[kts:kte, jts:jte, its:ite])
-        condition2 = prevp[kts:kte, jts:jte, its:ite] < 0.
+        rate_slice = (slice(kts, kte), slice(jts, jte), slice(its, ite))
+        coeres_rain = rslope2[(0,) + rate_slice].clone() * (
+            rslope[(0,) + rate_slice].clone()
+            * rslopeb[(0,) + rate_slice].clone()
+        ) ** 0.5
+        prevp_value = torch.where(
+            condition,
+            (rh[(0,) + rate_slice].clone() - 1.)
+            * (
+                precr1 * rslope2[(0,) + rate_slice].clone()
+                + precr2 * work2[rate_slice].clone() * coeres_rain
+            ) / work1[(0,) + rate_slice].clone(),
+            torch.zeros_like(coeres_rain),
+        )
+        condition2 = prevp_value < 0.
         condition2 = condition2 & condition
-        condition3 = prevp[kts:kte, jts:jte, its:ite] >= 0.
+        condition3 = prevp_value >= 0.
         condition3 = condition3 & condition
         
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.maximum(prevp[kts:kte, jts:jte, its:ite], 
-                    -qrs[0, kts:kte, jts:jte, its:ite] / dtcld), prevp[kts:kte, jts:jte, its:ite])
+        prevp_value = torch.where(
+            condition2,
+            torch.maximum(prevp_value, -qrs[(0,) + rate_slice].clone() / dtcld),
+            prevp_value,
+        )
         
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.maximum(prevp[kts:kte, jts:jte, its:ite], 
-                    supsat[kts:kte, jts:jte, its:ite] / dtcld /2.), prevp[kts:kte, jts:jte, its:ite])
+        prevp_value = torch.where(
+            condition2,
+            torch.maximum(prevp_value, supsat[rate_slice].clone() / dtcld / 2.),
+            prevp_value,
+        )
         
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition3, torch.minimum(prevp[kts:kte, jts:jte, its:ite], 
-                    supsat[kts:kte, jts:jte, its:ite] / dtcld /2.), prevp[kts:kte, jts:jte, its:ite])
+        prevp_value = torch.where(
+            condition3,
+            torch.minimum(prevp_value, supsat[rate_slice].clone() / dtcld / 2.),
+            prevp_value,
+        )
+        prevp_next = prevp.clone()
+        prevp_next[rate_slice] = prevp_value
+        prevp = prevp_next
         
         # cold rain processes
         supcol[kts:kte, jts:jte, its:ite] = t0c - t[kts:kte, jts:jte, its:ite]
         n0sfac[kts:kte, jts:jte, its:ite] = torch.maximum(torch.minimum(torch.exp(alpha * supcol[kts:kte, jts:jte, its:ite]), torch.tensor(n0smax/n0s)), torch.tensor(1.))
         
-        supsat[kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite], torch.tensor(qmin)) - qstmp[1, kts:kte, jts:jte, its:ite]
+        supsat[kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite], torch.tensor(qmin)) - qstmp_mixed
         
         satdt[kts:kte, jts:jte, its:ite] = supsat[kts:kte, jts:jte, its:ite] / dtcld
         ifsat[kts:kte, jts:jte, its:ite] = 0
         
         # Ni ice crystal number concentraiton
-        worktmp[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * torch.maximum(qci[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
-        worktmp[kts:kte, jts:jte, its:ite] = worktmp[kts:kte, jts:jte, its:ite] ** 0.75
-        xni[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(5.38e7 * worktmp[kts:kte, jts:jte, its:ite], torch.tensor(1.e3)), torch.tensor(1.e6))
+        worktmp_value = den[kts:kte, jts:jte, its:ite] * torch.maximum(
+            qci[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin)
+        )
+        worktmp_value = worktmp_value ** 0.75
+        xni[kts:kte, jts:jte, its:ite] = torch.minimum(
+            torch.maximum(5.38e7 * worktmp_value, torch.tensor(1.e3)),
+            torch.tensor(1.e6),
+        )
         eacrs[kts:kte, jts:jte, its:ite] = torch.exp(0.07 * (-supcol[kts:kte, jts:jte, its:ite]))
         
         xmi[kts:kte, jts:jte, its:ite] = den[kts:kte, jts:jte, its:ite] * qci[1, kts:kte, jts:jte, its:ite] / \
                                          xni[kts:kte, jts:jte, its:ite]
-        diameter[kts:kte, jts:jte, its:ite] = torch.minimum(dicon * xmi[kts:kte, jts:jte, its:ite] ** 0.5, torch.tensor(dimax))
+        xmi_value = xmi[kts:kte, jts:jte, its:ite].clone()
+        positive_xmi = xmi_value > 0.0
+        safe_xmi = torch.where(positive_xmi, xmi_value, torch.ones_like(xmi_value))
+        diameter_value = torch.minimum(
+            dicon * torch.sqrt(safe_xmi), torch.tensor(dimax)
+        )
+        diameter[kts:kte, jts:jte, its:ite] = torch.where(
+            positive_xmi, diameter_value, torch.tensor(0.0)
+        )
         vt2i[kts:kte, jts:jte, its:ite] = 1.49e4 * diameter[kts:kte, jts:jte, its:ite] ** 1.31
         vt2r[kts:kte, jts:jte, its:ite] = pvtr * rslopeb[0, kts:kte, jts:jte, its:ite] * denfac[kts:kte, jts:jte, its:ite]
         vt2s[kts:kte, jts:jte, its:ite] = pvts * rslopeb[1, kts:kte, jts:jte, its:ite] * denfac[kts:kte, jts:jte, its:ite]
@@ -665,15 +790,15 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         acrfac[kts:kte, jts:jte, its:ite] = 2. * rslope3[0, kts:kte, jts:jte, its:ite] + 2. * diameter[kts:kte, jts:jte, its:ite] * \
                 rslope2[0, kts:kte, jts:jte, its:ite] + diameter[kts:kte, jts:jte, its:ite] ** 2 * rslope[0, kts:kte, jts:jte, its:ite]
         praci[kts:kte, jts:jte, its:ite] = pi * qci[1, kts:kte, jts:jte, its:ite] * n0r * torch.abs(vt2r[kts:kte, jts:jte, its:ite] - 
-                                           vt2i[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite]
-        praci[kts:kte, jts:jte, its:ite] = torch.minimum(praci[kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite] / dtcld)
-        praci[kts:kte, jts:jte, its:ite] = torch.where(condition1, praci[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                                           vt2i[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite].clone() / 4.
+        praci[kts:kte, jts:jte, its:ite] = torch.minimum(praci[kts:kte, jts:jte, its:ite].clone(), qci[1, kts:kte, jts:jte, its:ite] / dtcld)
+        praci[kts:kte, jts:jte, its:ite] = torch.where(condition1, praci[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # piacr: Accretion of rain by cloud ice
         piacr[kts:kte, jts:jte, its:ite] = pi ** 2 * avtr * n0r * denr * xni[kts:kte, jts:jte, its:ite] * \
                 denfac[kts:kte, jts:jte, its:ite] * g6pbr * rslope3[0, kts:kte, jts:jte, its:ite] ** 2 * \
                 rslopeb[0, kts:kte, jts:jte, its:ite] / 24. / den[kts:kte, jts:jte, its:ite]
-        piacr[kts:kte, jts:jte, its:ite] = torch.minimum(piacr[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
-        piacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, piacr[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        piacr[kts:kte, jts:jte, its:ite] = torch.minimum(piacr[kts:kte, jts:jte, its:ite].clone(), qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
+        piacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, piacr[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # psaci: Accretion of cloud ice by snow
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] > qcrmin
         condition1 = condition1 & condition
@@ -681,9 +806,9 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                 rslope2[1, kts:kte, jts:jte, its:ite] + diameter[kts:kte, jts:jte, its:ite] ** 2 * rslope[1, kts:kte, jts:jte, its:ite]
         psaci[kts:kte, jts:jte, its:ite] = pi * qci[1, kts:kte, jts:jte, its:ite] * eacrs[kts:kte, jts:jte, its:ite] * n0s * \
                 n0sfac[kts:kte, jts:jte, its:ite] * torch.abs(vt2ave[kts:kte, jts:jte, its:ite] - vt2i[kts:kte, jts:jte, its:ite]) * \
-                acrfac[kts:kte, jts:jte, its:ite] / 4.
-        psaci[kts:kte, jts:jte, its:ite] = torch.minimum(psaci[kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite] / dtcld)
-        psaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaci[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                acrfac[kts:kte, jts:jte, its:ite].clone() / 4.
+        psaci[kts:kte, jts:jte, its:ite] = torch.minimum(psaci[kts:kte, jts:jte, its:ite].clone(), qci[1, kts:kte, jts:jte, its:ite] / dtcld)
+        psaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaci[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # pgaci: Accretion of cloud ice by graupel
         condition1 = qrs[2, kts:kte, jts:jte, its:ite] > qcrmin
         condition1 = condition1 & condition
@@ -691,9 +816,9 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         acrfac[kts:kte, jts:jte, its:ite] = 2. * rslope3[2, kts:kte, jts:jte, its:ite] + 2. * diameter[kts:kte, jts:jte, its:ite] * rslope2[2, kts:kte, jts:jte, its:ite] + \
                 diameter[kts:kte, jts:jte, its:ite] **2 * rslope[2, kts:kte, jts:jte, its:ite]
         pgaci[kts:kte, jts:jte, its:ite] = pi * egi[kts:kte, jts:jte, its:ite] * qci[1, kts:kte, jts:jte, its:ite] * n0g * \
-                torch.abs(vt2ave[kts:kte, jts:jte, its:ite] - vt2i[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite] / 4.
-        pgaci[kts:kte, jts:jte, its:ite] = torch.min(pgaci[kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite] / dtcld)
-        pgaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaci[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                torch.abs(vt2ave[kts:kte, jts:jte, its:ite] - vt2i[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite].clone() / 4.
+        pgaci[kts:kte, jts:jte, its:ite] = torch.min(pgaci[kts:kte, jts:jte, its:ite].clone(), qci[1, kts:kte, jts:jte, its:ite] / dtcld)
+        pgaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaci[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         
         # psacw: Accretion of cloud water by snow
         condition = qrs[1, kts:kte, jts:jte, its:ite] > qcrmin
@@ -702,22 +827,22 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         psacw[kts:kte, jts:jte, its:ite] = torch.minimum(pacrc * n0sfac[kts:kte, jts:jte, its:ite] * rslope3[1, kts:kte, jts:jte, its:ite] * 
                               rslopeb[1, kts:kte, jts:jte, its:ite] * qci[0, kts:kte, jts:jte, its:ite] * 
                               denfac[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite] / dtcld)
-        psacw[kts:kte, jts:jte, its:ite] = torch.where(condition, psacw[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        psacw[kts:kte, jts:jte, its:ite] = torch.where(condition, psacw[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # pgacw: Accretion of cloud water by graupel
         condition = qrs[2, kts:kte, jts:jte, its:ite] > qcrmin 
         condition1 = qci[0, kts:kte, jts:jte, its:ite] > qmin
         condition = condition & condition1
-        pgacw[kts:kte, jts:jte, its:ite] = torch.minimum(pacrc * rslope3[2, kts:kte, jts:jte, its:ite] * 
+        pgacw[kts:kte, jts:jte, its:ite] = torch.minimum(pacrg * rslope3[2, kts:kte, jts:jte, its:ite] * 
                               rslopeb[2, kts:kte, jts:jte, its:ite] * qci[0, kts:kte, jts:jte, its:ite] * 
                               denfac[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite] / dtcld)
-        pgacw[kts:kte, jts:jte, its:ite] = torch.where(condition, pgacw[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        pgacw[kts:kte, jts:jte, its:ite] = torch.where(condition, pgacw[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         
         # paacw: Accretion of cloud water by averaged snow/graupel
         condition = qsum[kts:kte, jts:jte, its:ite] > 1.e-15
         paacw[kts:kte, jts:jte, its:ite] = (qrs[1, kts:kte, jts:jte, its:ite] * psacw[kts:kte, jts:jte, its:ite] + 
                                             qrs[2, kts:kte, jts:jte, its:ite] * pgacw[kts:kte, jts:jte, its:ite] ) / \
                                             qsum[kts:kte, jts:jte, its:ite]
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition, paacw[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition, paacw[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         
         # pracs: Accretion of snow by rain
         condition = qrs[1, kts:kte, jts:jte, its:ite] > qcrmin 
@@ -730,9 +855,9 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                 rslope2[0, kts:kte, jts:jte, its:ite] + 0.5 * rslope2[1, kts:kte, jts:jte, its:ite] ** 2 * rslope3[0, kts:kte, jts:jte, its:ite]
         pracs[kts:kte, jts:jte, its:ite] = pi ** 2 * n0r * n0s * n0sfac[kts:kte, jts:jte, its:ite] * \
                 torch.abs(vt2r[kts:kte, jts:jte, its:ite] - vt2ave[kts:kte, jts:jte, its:ite]) * (dens / den[kts:kte, jts:jte, its:ite]) * \
-                acrfac[kts:kte, jts:jte, its:ite]
-        pracs[kts:kte, jts:jte, its:ite] = torch.minimum(pracs[kts:kte, jts:jte, its:ite], qrs[1, kts:kte, jts:jte, its:ite] / dtcld)
-        pracs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracs[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                acrfac[kts:kte, jts:jte, its:ite].clone()
+        pracs[kts:kte, jts:jte, its:ite] = torch.minimum(pracs[kts:kte, jts:jte, its:ite].clone(), qrs[1, kts:kte, jts:jte, its:ite] / dtcld)
+        pracs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracs[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         
         # psacr: Accretion of rain by snow
         acrfac[kts:kte, jts:jte, its:ite] = 5. * rslope3[0, kts:kte, jts:jte, its:ite] ** 2 * \
@@ -740,9 +865,9 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                 rslope2[1, kts:kte, jts:jte, its:ite] + 0.5 * rslope2[0, kts:kte, jts:jte, its:ite] ** 2 * rslope3[1, kts:kte, jts:jte, its:ite]
         psacr[kts:kte, jts:jte, its:ite] = pi ** 2 * n0r * n0s * n0sfac[kts:kte, jts:jte, its:ite] * \
                 torch.abs(vt2r[kts:kte, jts:jte, its:ite] - vt2ave[kts:kte, jts:jte, its:ite]) * (denr / den[kts:kte, jts:jte, its:ite]) * \
-                acrfac[kts:kte, jts:jte, its:ite]
-        psacr[kts:kte, jts:jte, its:ite] = torch.minimum(psacr[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
-        psacr[kts:kte, jts:jte, its:ite] = torch.where(condition, psacr[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                acrfac[kts:kte, jts:jte, its:ite].clone()
+        psacr[kts:kte, jts:jte, its:ite] = torch.minimum(psacr[kts:kte, jts:jte, its:ite].clone(), qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
+        psacr[kts:kte, jts:jte, its:ite] = torch.where(condition, psacr[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # pgacr: Accretion of rain by graupel
         condition = qrs[2, kts:kte, jts:jte, its:ite] > qcrmin 
         condition1 = qrs[0, kts:kte, jts:jte, its:ite] > qcrmin
@@ -751,14 +876,14 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
                 rslope[2, kts:kte, jts:jte, its:ite] + 2. * rslope3[0, kts:kte, jts:jte, its:ite] * rslope2[0, kts:kte, jts:jte, its:ite] * \
                 rslope2[2, kts:kte, jts:jte, its:ite] + 0.5 * rslope2[0, kts:kte, jts:jte, its:ite] ** 2 * rslope3[2, kts:kte, jts:jte, its:ite]
         pgacr[kts:kte, jts:jte, its:ite] = pi ** 2 * n0r * n0g * torch.abs(vt2r[kts:kte, jts:jte, its:ite] - vt2ave[kts:kte, jts:jte, its:ite]) * (
-                denr / den[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite]
-        pgacr[kts:kte, jts:jte, its:ite] = torch.minimum(pgacr[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
-        pgacr[kts:kte, jts:jte, its:ite] = torch.where(condition, pgacr[kts:kte, jts:jte, its:ite], torch.tensor(0))
+                denr / den[kts:kte, jts:jte, its:ite]) * acrfac[kts:kte, jts:jte, its:ite].clone()
+        pgacr[kts:kte, jts:jte, its:ite] = torch.minimum(pgacr[kts:kte, jts:jte, its:ite].clone(), qrs[0, kts:kte, jts:jte, its:ite] / dtcld)
+        pgacr[kts:kte, jts:jte, its:ite] = torch.where(condition, pgacr[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # pgacs: Accretion of snow by graupel
         condition = qrs[2, kts:kte, jts:jte, its:ite] > qcrmin 
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] > qcrmin
         condition = condition & condition1
-        pgacs[kts:kte, jts:jte, its:ite] =  torch.where(condition, torch.tensor(0), pgacs[kts:kte, jts:jte, its:ite])
+        pgacs[kts:kte, jts:jte, its:ite] =  torch.where(condition, torch.tensor(0), pgacs[kts:kte, jts:jte, its:ite].clone())
         condition = supcol[kts:kte, jts:jte, its:ite] <= 0.
         # pseml: Enhanced melting of snow by accretion of water
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] > 0. 
@@ -766,32 +891,60 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         pseml[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(cliq * supcol[kts:kte, jts:jte, its:ite] * 
                 (paacw[kts:kte, jts:jte, its:ite] + psacr[kts:kte, jts:jte, its:ite]) / xlf0, -qrs[1, kts:kte, jts:jte, its:ite] /
                 dtcld), torch.tensor(0.))
-        pseml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pseml[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        pseml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pseml[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         # pgeml: Enhanced melting of graupel by accretion of water
         condition1 = qrs[2, kts:kte, jts:jte, its:ite] > 0.
         condition1 = condition & condition1
         pgeml[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(cliq * supcol[kts:kte, jts:jte, its:ite] * 
-                (paacw[kts:kte, jts:jte, its:ite] + psacr[kts:kte, jts:jte, its:ite]) / xlf0, -qrs[2, kts:kte, jts:jte, its:ite] /
+                (paacw[kts:kte, jts:jte, its:ite] + pgacr[kts:kte, jts:jte, its:ite]) / xlf0, -qrs[2, kts:kte, jts:jte, its:ite] /
                 dtcld), torch.tensor(0.))
-        pgeml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgeml[kts:kte, jts:jte, its:ite], torch.tensor(0))
+        pgeml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgeml[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0))
         
         condition = supcol[kts:kte, jts:jte, its:ite] > 0.
         # pidep: Deposition/Sublimation rate of ice
         condition1 = qci[1, kts:kte, jts:jte, its:ite] > 0. 
         condition2 = ifsat[kts:kte, jts:jte, its:ite] != 1 
         condition1 = condition1 & condition2 & condition
-        pidep[kts:kte, jts:jte, its:ite] = torch.where(condition1, 4. * diameter[kts:kte, jts:jte, its:ite] * xni[kts:kte, jts:jte, its:ite] * \
-                (rh[1, kts:kte, jts:jte, its:ite] - 1.) / work1[1, kts:kte, jts:jte, its:ite], torch.tensor(0))
-        supice[kts:kte, jts:jte, its:ite] = torch.where(condition1, satdt[kts:kte, jts:jte, its:ite] - prevp[kts:kte, jts:jte, its:ite], torch.tensor(0))
-        condition2 = pidep[kts:kte, jts:jte, its:ite] < 0. 
+        pidep_value = torch.where(
+            condition1,
+            4. * diameter[rate_slice].clone() * xni[rate_slice].clone()
+            * (rh[(1,) + rate_slice].clone() - 1.)
+            / work1[(1,) + rate_slice].clone(),
+            torch.tensor(0),
+        )
+        supice_value = torch.where(
+            condition1,
+            satdt[rate_slice].clone() - prevp[rate_slice].clone(),
+            torch.tensor(0),
+        )
+        condition2 = pidep_value < 0.
         condition2 = condition2 & condition1
-        condition3 = pidep[kts:kte, jts:jte, its:ite] >= 0.
+        condition3 = pidep_value >= 0.
         condition3 = condition3 & condition1
-        pidep[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.maximum(torch.maximum(torch.maximum(
-                pidep[kts:kte, jts:jte, its:ite], satdt[kts:kte, jts:jte, its:ite] / 2), supice[kts:kte, jts:jte, its:ite]), 
-                -qci[1, kts:kte, jts:jte, its:ite] / dtcld), pidep[kts:kte, jts:jte, its:ite])
-        pidep[kts:kte, jts:jte, its:ite] = torch.where(condition3, torch.minimum(torch.minimum(
-                pidep[kts:kte, jts:jte, its:ite], satdt[kts:kte, jts:jte, its:ite] / 2), supice[kts:kte, jts:jte, its:ite]), pidep[kts:kte, jts:jte, its:ite])
+        pidep_value = torch.where(
+            condition2,
+            torch.maximum(
+                torch.maximum(
+                    torch.maximum(pidep_value, satdt[rate_slice].clone() / 2),
+                    supice_value,
+                ),
+                -qci[(1,) + rate_slice].clone() / dtcld,
+            ),
+            pidep_value,
+        )
+        pidep_value = torch.where(
+            condition3,
+            torch.minimum(
+                torch.minimum(pidep_value, satdt[rate_slice].clone() / 2),
+                supice_value,
+            ),
+            pidep_value,
+        )
+        pidep_next = pidep.clone()
+        supice_next = supice.clone()
+        pidep_next[rate_slice] = pidep_value
+        supice_next[rate_slice] = supice_value
+        pidep, supice = pidep_next, supice_next
         condition2 = torch.abs(prevp[kts:kte, jts:jte, its:ite] + pidep[kts:kte, jts:jte, its:ite]) >= \
                 torch.abs(satdt[kts:kte, jts:jte, its:ite]) 
         condition2 = condition2 & condition1
@@ -801,26 +954,56 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         condition2 = ifsat[kts:kte, jts:jte, its:ite] != 1 
         condition1 = condition1 & condition2 & condition
         
-        coeres[kts:kte, jts:jte, its:ite] = rslope2[1, kts:kte, jts:jte, its:ite] * (rslope[1, kts:kte, jts:jte, its:ite] * 
-                                            rslopeb[1, kts:kte, jts:jte, its:ite]) ** 0.5
-        psdep[kts:kte, jts:jte, its:ite] = (rh[1, kts:kte, jts:jte, its:ite] - 1.) * n0sfac[kts:kte, jts:jte, its:ite] * (
-                precs1 * rslope2[1, kts:kte, jts:jte, its:ite] + precs2 * work2[kts:kte, jts:jte, its:ite] * 
-                coeres[kts:kte, jts:jte, its:ite]) / work1[1, kts:kte, jts:jte, its:ite]
+        coeres_snow_dep = rslope2[(1,) + rate_slice].clone() * (
+            rslope[(1,) + rate_slice].clone()
+            * rslopeb[(1,) + rate_slice].clone()
+        ) ** 0.5
+        psdep_value = (
+            (rh[(1,) + rate_slice].clone() - 1.) * n0sfac[rate_slice].clone()
+            * (
+                precs1 * rslope2[(1,) + rate_slice].clone()
+                + precs2 * work2[rate_slice].clone() * coeres_snow_dep
+            ) / work1[(1,) + rate_slice].clone()
+        )
+        psdep_value = torch.where(condition1, psdep_value, torch.tensor(0))
+        supice_value = torch.where(
+            condition1,
+            satdt[rate_slice].clone() - prevp[rate_slice].clone()
+            - pidep[rate_slice].clone(),
+            torch.tensor(0),
+        )
         
-        psdep[kts:kte, jts:jte, its:ite] = torch.where(condition1, psdep[kts:kte, jts:jte, its:ite], torch.tensor(0))
-        supice[kts:kte, jts:jte, its:ite] = torch.where(condition1, satdt[kts:kte, jts:jte, its:ite] - prevp[kts:kte, jts:jte, its:ite] - \
-                                            pidep[kts:kte, jts:jte, its:ite], torch.tensor(0))
-        
-        condition2 = psdep[kts:kte, jts:jte, its:ite] < 0. 
+        condition2 = psdep_value < 0.
         condition2 = condition2 & condition1
-        condition3 = psdep[kts:kte, jts:jte, its:ite] >= 0.
+        condition3 = psdep_value >= 0.
         condition3 = condition3 & condition1
 
-        psdep[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.maximum(torch.maximum(torch.maximum(
-                psdep[kts:kte, jts:jte, its:ite], -qrs[1, kts:kte, jts:jte, its:ite] / dtcld), satdt[kts:kte, jts:jte, its:ite] / 2), 
-                supice[kts:kte, jts:jte, its:ite]), psdep[kts:kte, jts:jte, its:ite])
-        psdep[kts:kte, jts:jte, its:ite] = torch.where(condition3, torch.minimum(torch.minimum(
-                psdep[kts:kte, jts:jte, its:ite], satdt[kts:kte, jts:jte, its:ite] / 2), supice[kts:kte, jts:jte, its:ite]), psdep[kts:kte, jts:jte, its:ite])
+        psdep_value = torch.where(
+            condition2,
+            torch.maximum(
+                torch.maximum(
+                    torch.maximum(
+                        psdep_value, -qrs[(1,) + rate_slice].clone() / dtcld
+                    ),
+                    satdt[rate_slice].clone() / 2,
+                ),
+                supice_value,
+            ),
+            psdep_value,
+        )
+        psdep_value = torch.where(
+            condition3,
+            torch.minimum(
+                torch.minimum(psdep_value, satdt[rate_slice].clone() / 2),
+                supice_value,
+            ),
+            psdep_value,
+        )
+        psdep_next = psdep.clone()
+        supice_next = supice.clone()
+        psdep_next[rate_slice] = psdep_value
+        supice_next[rate_slice] = supice_value
+        psdep, supice = psdep_next, supice_next
         
         condition2 = torch.abs(prevp[kts:kte, jts:jte, its:ite] + pidep[kts:kte, jts:jte, its:ite] + psdep[kts:kte, jts:jte, its:ite]) >= \
                 torch.abs(satdt[kts:kte, jts:jte, its:ite]) 
@@ -831,26 +1014,54 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         condition2 = ifsat[kts:kte, jts:jte, its:ite] != 1 
         condition1 = condition1 & condition2 & condition
         
-        coeres[kts:kte, jts:jte, its:ite] = rslope2[2, kts:kte, jts:jte, its:ite] * (rslope[2, kts:kte, jts:jte, its:ite] * 
-                                            rslopeb[2, kts:kte, jts:jte, its:ite]) ** 0.5
-        pgdep[kts:kte, jts:jte, its:ite] = (rh[1, kts:kte, jts:jte, its:ite] - 1.) * (
-                precg1 * rslope2[2, kts:kte, jts:jte, its:ite] + precg2 * work2[kts:kte, jts:jte, its:ite] * 
-                coeres[kts:kte, jts:jte, its:ite]) / work1[1, kts:kte, jts:jte, its:ite]
-        
-        pgdep[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgdep[kts:kte, jts:jte, its:ite], torch.tensor(0))
-        
-        supice[kts:kte, jts:jte, its:ite] = torch.where(condition1, satdt[kts:kte, jts:jte, its:ite] - prevp[kts:kte, jts:jte, its:ite] - \
-                pidep[kts:kte, jts:jte, its:ite] - psdep[kts:kte, jts:jte, its:ite], torch.tensor(0))
-        condition2 = pgdep[kts:kte, jts:jte, its:ite] < 0. 
+        coeres_graupel_dep = rslope2[(2,) + rate_slice].clone() * (
+            rslope[(2,) + rate_slice].clone()
+            * rslopeb[(2,) + rate_slice].clone()
+        ) ** 0.5
+        pgdep_value = (
+            (rh[(1,) + rate_slice].clone() - 1.)
+            * (
+                precg1 * rslope2[(2,) + rate_slice].clone()
+                + precg2 * work2[rate_slice].clone() * coeres_graupel_dep
+            ) / work1[(1,) + rate_slice].clone()
+        )
+        pgdep_value = torch.where(condition1, pgdep_value, torch.tensor(0))
+        supice_value = torch.where(
+            condition1,
+            satdt[rate_slice].clone() - prevp[rate_slice].clone()
+            - pidep[rate_slice].clone() - psdep[rate_slice].clone(),
+            torch.tensor(0),
+        )
+        condition2 = pgdep_value < 0.
         condition2 = condition2 & condition1
-        condition3 = pgdep[kts:kte, jts:jte, its:ite] >= 0.
+        condition3 = pgdep_value >= 0.
         condition3 = condition3 & condition1
-        pgdep[kts:kte, jts:jte, its:ite] = torch.where(condition2, torch.maximum(torch.maximum(torch.maximum(
-                pgdep[kts:kte, jts:jte, its:ite], -qrs[2, kts:kte, jts:jte, its:ite] / dtcld), satdt[kts:kte, jts:jte, its:ite] / 2), 
-                supice[kts:kte, jts:jte, its:ite]), pgdep[kts:kte, jts:jte, its:ite])
-        
-        pgdep[kts:kte, jts:jte, its:ite] = torch.where(condition3, torch.minimum(torch.minimum(
-                pgdep[kts:kte, jts:jte, its:ite], satdt[kts:kte, jts:jte, its:ite] / 2), supice[kts:kte, jts:jte, its:ite]), pgdep[kts:kte, jts:jte, its:ite])
+        pgdep_value = torch.where(
+            condition2,
+            torch.maximum(
+                torch.maximum(
+                    torch.maximum(
+                        pgdep_value, -qrs[(2,) + rate_slice].clone() / dtcld
+                    ),
+                    satdt[rate_slice].clone() / 2,
+                ),
+                supice_value,
+            ),
+            pgdep_value,
+        )
+        pgdep_value = torch.where(
+            condition3,
+            torch.minimum(
+                torch.minimum(pgdep_value, satdt[rate_slice].clone() / 2),
+                supice_value,
+            ),
+            pgdep_value,
+        )
+        pgdep_next = pgdep.clone()
+        supice_next = supice.clone()
+        pgdep_next[rate_slice] = pgdep_value
+        supice_next[rate_slice] = supice_value
+        pgdep, supice = pgdep_next, supice_next
         
         condition2 = torch.abs(prevp[kts:kte, jts:jte, its:ite] + pidep[kts:kte, jts:jte, its:ite] + 
                                psdep[kts:kte, jts:jte, its:ite] + pgdep[kts:kte, jts:jte, its:ite]) >= \
@@ -864,18 +1075,28 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         supice[kts:kte, jts:jte, its:ite] = satdt[kts:kte, jts:jte, its:ite] - prevp[kts:kte, jts:jte, its:ite] - \
                 pidep[kts:kte, jts:jte, its:ite] - psdep[kts:kte, jts:jte, its:ite] - pgdep[kts:kte, jts:jte, its:ite]
         roqi0[kts:kte, jts:jte, its:ite] = 4.92e-11 * (1.e3 * torch.exp(0.1 * supcol[kts:kte, jts:jte, its:ite])) ** 1.33
-        pigen[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(0.), (roqi0[kts:kte, jts:jte, its:ite] / den[kts:kte, jts:jte, its:ite] -
-                                                              torch.maximum(qci[1, kts:kte, jts:jte, its:ite], torch.tensor(0.))) / dtcld)
-        pigen[kts:kte, jts:jte, its:ite] = torch.minimum(torch.minimum(pigen[kts:kte, jts:jte, its:ite], 
-                                           satdt[kts:kte, jts:jte, its:ite]), supice[kts:kte, jts:jte, its:ite])
+        pigen_value = torch.maximum(
+            torch.tensor(0.),
+            (
+                roqi0[kts:kte, jts:jte, its:ite]
+                / den[kts:kte, jts:jte, its:ite]
+                - torch.maximum(
+                    qci[1, kts:kte, jts:jte, its:ite], torch.tensor(0.)
+                )
+            ) / dtcld,
+        )
+        pigen_value = torch.minimum(
+            torch.minimum(pigen_value, satdt[kts:kte, jts:jte, its:ite]),
+            supice[kts:kte, jts:jte, its:ite],
+        )
         #print("in wsm6 pigen2:",pigen[2,160,12],roqi0[2,160,12],satdt[2,160,12],supice[2,160,12],den[2,160,12],qci[1,2,160,12])
-        pigen[kts:kte, jts:jte, its:ite] = torch.where(condition1, pigen[kts:kte, jts:jte, its:ite], torch.tensor(0.))
+        pigen_value = torch.where(condition1, pigen_value, torch.tensor(0.))
         # psaut: conversion(aggregation) of ice to snow
         condition1 = qci[1, kts:kte, jts:jte, its:ite] > 0. 
         condition1 = condition1 & condition
         psaut[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(0.), (qci[1, kts:kte, jts:jte, its:ite] - roqimax / 
                                                               den[kts:kte, jts:jte, its:ite]) / dtcld)
-        psaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaut[kts:kte, jts:jte, its:ite], torch.tensor(0.))
+        psaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaut[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0.))
         
         # pgaut: conversion(aggregation) of snow to graupel
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] > 0. 
@@ -883,33 +1104,54 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         pgaut[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(torch.tensor(0.), 1.e-3 * torch.exp(
                 -0.09 * supcol[kts:kte, jts:jte, its:ite]) * (qrs[1, kts:kte, jts:jte, its:ite] - qs0)), 
                 qrs[1, kts:kte, jts:jte, its:ite] / dtcld)
-        pgaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaut[kts:kte, jts:jte, its:ite], torch.tensor(0.))
+        pgaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaut[kts:kte, jts:jte, its:ite].clone(), torch.tensor(0.))
         # psevp: Evaporation of melting snow
         condition = supcol[kts:kte, jts:jte, its:ite] < 0.
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] > 0. 
         condition2 = rh[0, kts:kte, jts:jte, its:ite] < 1. 
         condition1 = condition1 & condition2 & condition
-        coeres[kts:kte, jts:jte, its:ite] = rslope2[1, kts:kte, jts:jte, its:ite] * (rslope[1, kts:kte, jts:jte, its:ite] * 
-                                            rslopeb[1, kts:kte, jts:jte, its:ite]) ** 0.5
-        psevp[kts:kte, jts:jte, its:ite] = (rh[0, kts:kte, jts:jte, its:ite] - 1.) * n0sfac[kts:kte, jts:jte, its:ite] * (
-                precs1 * rslope2[1, kts:kte, jts:jte, its:ite] + precs2 * work2[kts:kte, jts:jte, its:ite] * 
-                coeres[kts:kte, jts:jte, its:ite]) / work1[0, kts:kte, jts:jte, its:ite]
-        psevp[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(psevp[kts:kte, jts:jte, its:ite], 
-                                           -qrs[1, kts:kte, jts:jte, its:ite] / dtcld), torch.tensor(0.))
-        psevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, psevp[kts:kte, jts:jte, its:ite], torch.tensor(0.))
+        evap_slice = (slice(kts, kte), slice(jts, jte), slice(its, ite))
+        rh0_evap = rh[0][evap_slice].clone()
+        n0sfac_evap = n0sfac[evap_slice].clone()
+        rslope2_snow = rslope2[1][evap_slice].clone()
+        rslope_snow = rslope[1][evap_slice].clone()
+        rslopeb_snow = rslopeb[1][evap_slice].clone()
+        rslope2_graupel = rslope2[2][evap_slice].clone()
+        rslope_graupel = rslope[2][evap_slice].clone()
+        rslopeb_graupel = rslopeb[2][evap_slice].clone()
+        work2_evap = work2[evap_slice].clone()
+        work1_evap = work1[0][evap_slice].clone()
+        qrs1_evap = qrs[1][evap_slice].clone()
+        qrs2_evap = qrs[2][evap_slice].clone()
+        coeres_snow = rslope2_snow * (
+            rslope_snow * rslopeb_snow
+        ) ** 0.5
+        psevp_value = (rh0_evap - 1.) * n0sfac_evap * (
+            precs1 * rslope2_snow
+            + precs2 * work2_evap * coeres_snow
+        ) / work1_evap
+        psevp_value = torch.minimum(
+            torch.maximum(psevp_value, -qrs1_evap / dtcld),
+            torch.tensor(0.),
+        )
+        psevp_value = torch.where(condition1, psevp_value, torch.tensor(0.))
         # pgevp: Evaporation of melting graupel
         condition1 = qrs[2, kts:kte, jts:jte, its:ite] > 0. 
         condition2 = rh[0, kts:kte, jts:jte, its:ite] < 1. 
         condition1 = condition1 & condition2 & condition
-        coeres[kts:kte, jts:jte, its:ite] = rslope2[2, kts:kte, jts:jte, its:ite] * (rslope[2, kts:kte, jts:jte, its:ite] * 
-                                            rslopeb[2, kts:kte, jts:jte, its:ite]) ** 0.5
-        pgevp[kts:kte, jts:jte, its:ite] = (rh[0, kts:kte, jts:jte, its:ite] - 1.) * (
-                precg1 * rslope2[2, kts:kte, jts:jte, its:ite] + precg2 * work2[kts:kte, jts:jte, its:ite] * 
-                coeres[kts:kte, jts:jte, its:ite]) / work1[0, kts:kte, jts:jte, its:ite]
-        pgevp[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(pgevp[kts:kte, jts:jte, its:ite], 
-                                           -qrs[2, kts:kte, jts:jte, its:ite] / dtcld), torch.tensor(0.))
-        pgevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgevp[kts:kte, jts:jte, its:ite], torch.tensor(0.))
-        
+        coeres_graupel = rslope2_graupel * (
+            rslope_graupel * rslopeb_graupel
+        ) ** 0.5
+        pgevp_value = (rh0_evap - 1.) * (
+            precg1 * rslope2_graupel
+            + precg2 * work2_evap * coeres_graupel
+        ) / work1_evap
+        pgevp_value = torch.minimum(
+            torch.maximum(pgevp_value, -qrs2_evap / dtcld),
+            torch.tensor(0.),
+        )
+        pgevp_value = torch.where(condition1, pgevp_value, torch.tensor(0.))
+
         # check mass conservation and feedback to the large scale
         condition = qrs[0, kts:kte, jts:jte, its:ite] < 1.e-4 
         condition1 = qrs[1, kts:kte, jts:jte, its:ite] < 1.e-4
@@ -919,225 +1161,402 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         delta3[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.tensor(1.), torch.tensor(0.))
         
         condition = t[kts:kte, jts:jte, its:ite] <= t0c
+        warm_mask = ~condition
+        cold_slice = (slice(kts, kte), slice(jts, jte), slice(its, ite))
+        praut_cold = praut[cold_slice].clone()
+        pracw_cold = pracw[cold_slice].clone()
+        paacw_cold = paacw[cold_slice].clone()
+        psaut_cold = psaut[cold_slice].clone()
+        pigen_cold = pigen_value
+        pidep_cold = pidep[cold_slice].clone()
+        praci_cold = praci[cold_slice].clone()
+        psaci_cold = psaci[cold_slice].clone()
+        pgaci_cold = pgaci[cold_slice].clone()
+        prevp_cold = prevp[cold_slice].clone()
+        piacr_cold = piacr[cold_slice].clone()
+        psacr_cold = psacr[cold_slice].clone()
+        pgacr_cold = pgacr[cold_slice].clone()
+        psdep_cold = psdep[cold_slice].clone()
+        pgaut_cold = pgaut[cold_slice].clone()
+        pracs_cold = pracs[cold_slice].clone()
+        pgacs_cold = pgacs[cold_slice].clone()
+        pgdep_cold = pgdep[cold_slice].clone()
+        delta2_cold = delta2[cold_slice].clone()
+        delta3_cold = delta3[cold_slice].clone()
+        qci0_cold = qci[0][cold_slice].clone()
+        qci1_cold = qci[1][cold_slice].clone()
+        qrs0_cold = qrs[0][cold_slice].clone()
+        qrs1_cold = qrs[1][cold_slice].clone()
+        qrs2_cold = qrs[2][cold_slice].clone()
+
         # cloud water
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qci[0, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (praut[kts:kte, jts:jte, its:ite] + pracw[kts:kte, jts:jte, its:ite] + 
-                  paacw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite] 
+        value_current = torch.maximum(torch.tensor(qmin), qci0_cold)
+        source_current = (
+            praut_cold + pracw_cold + paacw_cold + paacw_cold
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        praut[kts:kte, jts:jte, its:ite] = torch.where(condition1, praut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praut[kts:kte, jts:jte, its:ite])
-        
-        pracw[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracw[kts:kte, jts:jte, its:ite])
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition1, paacw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], paacw[kts:kte, jts:jte, its:ite])
-        
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        praut_cold = torch.where(condition1, praut_cold * factor_current, praut_cold)
+        pracw_cold = torch.where(condition1, pracw_cold * factor_current, pracw_cold)
+        paacw_cold = torch.where(condition1, paacw_cold * factor_current, paacw_cold)
+
         # cloud ice
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qci[1, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (psaut[kts:kte, jts:jte, its:ite] - pigen[kts:kte, jts:jte, its:ite] - 
-                                             pidep[kts:kte, jts:jte, its:ite] + praci[kts:kte, jts:jte, its:ite] + 
-                                             psaci[kts:kte, jts:jte, its:ite] + pgaci[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qci1_cold)
+        source_current = (
+            psaut_cold - pigen_cold - pidep_cold + praci_cold
+            + psaci_cold + pgaci_cold
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        psaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psaut[kts:kte, jts:jte, its:ite])
-        #print("in wsm6 pigen1:",pigen[2,160,12],factor[2,160,12])
-        pigen[kts:kte, jts:jte, its:ite] = torch.where(condition1, pigen[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pigen[kts:kte, jts:jte, its:ite])
-        pidep[kts:kte, jts:jte, its:ite] = torch.where(condition1, pidep[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pidep[kts:kte, jts:jte, its:ite])
-        praci[kts:kte, jts:jte, its:ite] = torch.where(condition1, praci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praci[kts:kte, jts:jte, its:ite])
-        psaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psaci[kts:kte, jts:jte, its:ite])
-        pgaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgaci[kts:kte, jts:jte, its:ite])
-        
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        psaut_cold = torch.where(condition1, psaut_cold * factor_current, psaut_cold)
+        pigen_cold = torch.where(condition1, pigen_cold * factor_current, pigen_cold)
+        pidep_cold = torch.where(condition1, pidep_cold * factor_current, pidep_cold)
+        praci_cold = torch.where(condition1, praci_cold * factor_current, praci_cold)
+        psaci_cold = torch.where(condition1, psaci_cold * factor_current, psaci_cold)
+        pgaci_cold = torch.where(condition1, pgaci_cold * factor_current, pgaci_cold)
+
         # rain
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qrs[0, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (-praut[kts:kte, jts:jte, its:ite] - prevp[kts:kte, jts:jte, its:ite] - 
-                                             pracw[kts:kte, jts:jte, its:ite] + piacr[kts:kte, jts:jte, its:ite] + 
-                                             psacr[kts:kte, jts:jte, its:ite] + pgacr[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qrs0_cold)
+        source_current = (
+            -praut_cold - prevp_cold - pracw_cold + piacr_cold
+            + psacr_cold + pgacr_cold
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        praut[kts:kte, jts:jte, its:ite] = torch.where(condition1, praut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praut[kts:kte, jts:jte, its:ite])
-        
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, prevp[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], prevp[kts:kte, jts:jte, its:ite])
-        
-        pracw[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracw[kts:kte, jts:jte, its:ite])
-        piacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, piacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], piacr[kts:kte, jts:jte, its:ite])
-        psacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, psacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psacr[kts:kte, jts:jte, its:ite])
-        pgacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacr[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        praut_cold = torch.where(condition1, praut_cold * factor_current, praut_cold)
+        prevp_cold = torch.where(condition1, prevp_cold * factor_current, prevp_cold)
+        pracw_cold = torch.where(condition1, pracw_cold * factor_current, pracw_cold)
+        piacr_cold = torch.where(condition1, piacr_cold * factor_current, piacr_cold)
+        psacr_cold = torch.where(condition1, psacr_cold * factor_current, psacr_cold)
+        pgacr_cold = torch.where(condition1, pgacr_cold * factor_current, pgacr_cold)
+
         # snow
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qrs[1, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = -(psdep[kts:kte, jts:jte, its:ite] + psaut[kts:kte, jts:jte, its:ite] - 
-                                              pgaut[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + 
-                                              piacr[kts:kte, jts:jte, its:ite] * delta3[kts:kte, jts:jte, its:ite] + 
-                                              praci[kts:kte, jts:jte, its:ite] * delta3[kts:kte, jts:jte, its:ite] - 
-                                              pracs[kts:kte, jts:jte, its:ite] * (1. - delta2[kts:kte, jts:jte, its:ite]) + 
-                                              psacr[kts:kte, jts:jte, its:ite] * delta2[kts:kte, jts:jte, its:ite] + 
-                                              psaci[kts:kte, jts:jte, its:ite] - pgacs[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qrs1_cold)
+        source_current = -(
+            psdep_cold + psaut_cold - pgaut_cold + paacw_cold
+            + piacr_cold * delta3_cold + praci_cold * delta3_cold
+            - pracs_cold * (1. - delta2_cold) + psacr_cold * delta2_cold
+            + psaci_cold - pgacs_cold
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        psdep[kts:kte, jts:jte, its:ite] = torch.where(condition1, psdep[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psdep[kts:kte, jts:jte, its:ite])
-        psaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psaut[kts:kte, jts:jte, its:ite])
-        pgaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgaut[kts:kte, jts:jte, its:ite])
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition1, paacw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], paacw[kts:kte, jts:jte, its:ite])
-        piacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, piacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], piacr[kts:kte, jts:jte, its:ite])
-        praci[kts:kte, jts:jte, its:ite] = torch.where(condition1, praci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praci[kts:kte, jts:jte, its:ite])
-        psaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, psaci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psaci[kts:kte, jts:jte, its:ite])
-        pracs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracs[kts:kte, jts:jte, its:ite])
-        psacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, psacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psacr[kts:kte, jts:jte, its:ite])
-        pgacs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacs[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        psdep_cold = torch.where(condition1, psdep_cold * factor_current, psdep_cold)
+        psaut_cold = torch.where(condition1, psaut_cold * factor_current, psaut_cold)
+        pgaut_cold = torch.where(condition1, pgaut_cold * factor_current, pgaut_cold)
+        paacw_cold = torch.where(condition1, paacw_cold * factor_current, paacw_cold)
+        piacr_cold = torch.where(condition1, piacr_cold * factor_current, piacr_cold)
+        praci_cold = torch.where(condition1, praci_cold * factor_current, praci_cold)
+        psaci_cold = torch.where(condition1, psaci_cold * factor_current, psaci_cold)
+        pracs_cold = torch.where(condition1, pracs_cold * factor_current, pracs_cold)
+        psacr_cold = torch.where(condition1, psacr_cold * factor_current, psacr_cold)
+        pgacs_cold = torch.where(condition1, pgacs_cold * factor_current, pgacs_cold)
+
         # graupel
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qrs[2, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = -(pgdep[kts:kte, jts:jte, its:ite] + pgaut[kts:kte, jts:jte, its:ite] + 
-                                              piacr[kts:kte, jts:jte, its:ite] * (1. - delta3[kts:kte, jts:jte, its:ite]) + 
-                                              praci[kts:kte, jts:jte, its:ite] * (1. - delta3[kts:kte, jts:jte, its:ite]) + 
-                                              psacr[kts:kte, jts:jte, its:ite] * (1. - delta2[kts:kte, jts:jte, its:ite]) + 
-                                              pracs[kts:kte, jts:jte, its:ite] * (1. - delta2[kts:kte, jts:jte, its:ite]) + 
-                                              pgaci[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + 
-                                              pgacr[kts:kte, jts:jte, its:ite] + pgacs[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qrs2_cold)
+        source_current = -(
+            pgdep_cold + pgaut_cold + piacr_cold * (1. - delta3_cold)
+            + praci_cold * (1. - delta3_cold)
+            + psacr_cold * (1. - delta2_cold)
+            + pracs_cold * (1. - delta2_cold) + pgaci_cold
+            + paacw_cold + pgacr_cold + pgacs_cold
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        pgdep_cold = torch.where(condition1, pgdep_cold * factor_current, pgdep_cold)
+        pgaut_cold = torch.where(condition1, pgaut_cold * factor_current, pgaut_cold)
+        piacr_cold = torch.where(condition1, piacr_cold * factor_current, piacr_cold)
+        praci_cold = torch.where(condition1, praci_cold * factor_current, praci_cold)
+        psacr_cold = torch.where(condition1, psacr_cold * factor_current, psacr_cold)
+        pracs_cold = torch.where(condition1, pracs_cold * factor_current, pracs_cold)
+        paacw_cold = torch.where(condition1, paacw_cold * factor_current, paacw_cold)
+        pgaci_cold = torch.where(condition1, pgaci_cold * factor_current, pgaci_cold)
+        pgacr_cold = torch.where(condition1, pgacr_cold * factor_current, pgacr_cold)
+        pgacs_cold = torch.where(condition1, pgacs_cold * factor_current, pgacs_cold)
+
+        # Keep the limited cold-phase process rates local. Only prognostic
+        # fields are copied back to the full domain below.
         
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        pgdep[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgdep[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgdep[kts:kte, jts:jte, its:ite])
-        pgaut[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgaut[kts:kte, jts:jte, its:ite])
-        piacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, piacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], piacr[kts:kte, jts:jte, its:ite])
-        praci[kts:kte, jts:jte, its:ite] = torch.where(condition1, praci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praci[kts:kte, jts:jte, its:ite])
-        psacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, psacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psacr[kts:kte, jts:jte, its:ite])
-        pracs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracs[kts:kte, jts:jte, its:ite])
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition1, paacw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], paacw[kts:kte, jts:jte, its:ite])
-        pgaci[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgaci[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgaci[kts:kte, jts:jte, its:ite])
-        pgacr[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacr[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacr[kts:kte, jts:jte, its:ite])
-        pgacs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacs[kts:kte, jts:jte, its:ite])
+        cold_vapor_tendency = -(
+            prevp_cold + psdep_cold + pgdep_cold + pigen_cold + pidep_cold
+        )
+        q_before_cold = q[cold_slice].clone()
+        q_after_cold = torch.where(
+            condition,
+            q_before_cold + cold_vapor_tendency * dtcld,
+            q_before_cold,
+        )
+
+        qci0_after_cold = torch.where(
+            condition,
+            torch.clamp_min(
+                qci0_cold
+                - (praut_cold + pracw_cold + paacw_cold + paacw_cold) * dtcld,
+                0.0,
+            ),
+            qci0_cold,
+        )
         
-        work2[kts:kte, jts:jte, its:ite] = torch.where(condition, -(prevp[kts:kte, jts:jte, its:ite] + psdep[kts:kte, jts:jte, its:ite] + 
-                            pgdep[kts:kte, jts:jte, its:ite] + pigen[kts:kte, jts:jte, its:ite] + pidep[kts:kte, jts:jte, its:ite]), 
-                            work2[kts:kte, jts:jte, its:ite])
+        qrs0_after_cold = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs0_cold
+                + (
+                    praut_cold + pracw_cold + prevp_cold
+                    - piacr_cold - pgacr_cold - psacr_cold
+                ) * dtcld,
+                0.0,
+            ),
+            qrs0_cold,
+        )
         
-        # update
+        qci1_after_cold = torch.where(
+            condition,
+            torch.clamp_min(
+                qci1_cold
+                - (
+                    psaut_cold + praci_cold + psaci_cold + pgaci_cold
+                    - pigen_cold - pidep_cold
+                ) * dtcld,
+                0.0,
+            ),
+            qci1_cold,
+        )
+        qrs1_after_cold = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs1_cold
+                + (
+                    psdep_cold + psaut_cold + paacw_cold - pgaut_cold
+                    + piacr_cold * delta3_cold + praci_cold * delta3_cold
+                    + psaci_cold - pgacs_cold
+                    - pracs_cold * (1.0 - delta2_cold)
+                    + psacr_cold * delta2_cold
+                ) * dtcld,
+                0.0,
+            ),
+            qrs1_cold,
+        )
         
-        q[kts:kte, jts:jte, its:ite] = torch.where(condition, q[kts:kte, jts:jte, its:ite] + 
-                 work2[kts:kte, jts:jte, its:ite] * dtcld, q[kts:kte, jts:jte, its:ite])
-        #print("in wsm q update 1:", q[2,160,12], prevp[2,160,12], psdep[2,160,12], pgdep[2,160,12], pigen[2,160,12], pidep[2,160,12])
-        #注意paacw加了两次？
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qci[0, kts:kte, jts:jte, its:ite] - (praut[kts:kte, jts:jte, its:ite] + 
-                 pracw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite])
+        qrs2_after_cold = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs2_cold
+                + (
+                    pgdep_cold + pgaut_cold
+                    + piacr_cold * (1.0 - delta3_cold)
+                    + praci_cold * (1.0 - delta3_cold)
+                    + psacr_cold * (1.0 - delta2_cold)
+                    + pracs_cold * (1.0 - delta2_cold)
+                    + pgaci_cold + paacw_cold + pgacr_cold + pgacs_cold
+                ) * dtcld,
+                0.0,
+            ),
+            qrs2_cold,
+        )
+
+        q_next = q.clone()
+        qci_next = qci.clone()
+        qrs_next = qrs.clone()
+        q_next[cold_slice] = q_after_cold
+        qci_next[(0,) + cold_slice] = qci0_after_cold
+        qci_next[(1,) + cold_slice] = qci1_after_cold
+        qrs_next[(0,) + cold_slice] = qrs0_after_cold
+        qrs_next[(1,) + cold_slice] = qrs1_after_cold
+        qrs_next[(2,) + cold_slice] = qrs2_after_cold
+        q, qci, qrs = q_next, qci_next, qrs_next
         
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[0, kts:kte, jts:jte, its:ite] + (praut[kts:kte, jts:jte, its:ite] + 
-                 pracw[kts:kte, jts:jte, its:ite] + prevp[kts:kte, jts:jte, its:ite] - piacr[kts:kte, jts:jte, its:ite] - 
-                 pgacr[kts:kte, jts:jte, its:ite] - psacr[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite])
+        thermo_slice = cold_slice
+        xlf3_current = xls - xl[thermo_slice].clone()
+        xlwork2_current = -xls * (
+            psdep_cold + pgdep_cold + pidep_cold + pigen_cold
+        ) - xl[thermo_slice].clone() * prevp_cold - xlf3_current * (
+            piacr_cold + paacw_cold + paacw_cold + pgacr_cold + psacr_cold
+        )
         
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qci[1, kts:kte, jts:jte, its:ite] - (psaut[kts:kte, jts:jte, its:ite] + 
-                 praci[kts:kte, jts:jte, its:ite] + psaci[kts:kte, jts:jte, its:ite] + pgaci[kts:kte, jts:jte, its:ite] - 
-                 pigen[kts:kte, jts:jte, its:ite] - pidep[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qci[1, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qci[1, kts:kte, jts:jte, its:ite])
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[1, kts:kte, jts:jte, its:ite] + (psdep[kts:kte, jts:jte, its:ite] + 
-                 psaut[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] - pgaut[kts:kte, jts:jte, its:ite] + 
-                 piacr[kts:kte, jts:jte, its:ite] * delta3[kts:kte, jts:jte, its:ite] + praci[kts:kte, jts:jte, its:ite] * 
-                 delta3[kts:kte, jts:jte, its:ite] + psaci[kts:kte, jts:jte, its:ite] - pgacs[kts:kte, jts:jte, its:ite] - 
-                 pracs[kts:kte, jts:jte, its:ite] * (1. - delta2[kts:kte, jts:jte, its:ite]) + psacr[kts:kte, jts:jte, its:ite] * 
-                 delta2[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
+        t_before_ice_update = t[thermo_slice].clone()
+        cpm_current = cpm[thermo_slice].clone()
+        t_after_ice_update = torch.where(
+            condition,
+            t_before_ice_update - xlwork2_current / cpm_current * dtcld,
+            t_before_ice_update,
+        )
+        t_next = t.clone()
+        t_next[thermo_slice] = t_after_ice_update
+        t = t_next
         
-        qrs[1, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[1, kts:kte, jts:jte, its:ite])
-        
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[2, kts:kte, jts:jte, its:ite] + (pgdep[kts:kte, jts:jte, its:ite] + 
-                 pgaut[kts:kte, jts:jte, its:ite] + piacr[kts:kte, jts:jte, its:ite] * (1. - delta3[kts:kte, jts:jte, its:ite]) + 
-                 praci[kts:kte, jts:jte, its:ite] * (1. - delta3[kts:kte, jts:jte, its:ite]) + psacr[kts:kte, jts:jte, its:ite] * (1. - 
-                 delta2[kts:kte, jts:jte, its:ite]) + pracs[kts:kte, jts:jte, its:ite] * (1. - delta2[kts:kte, jts:jte, its:ite]) + 
-                 pgaci[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + pgacr[kts:kte, jts:jte, its:ite] + 
-                 pgacs[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qrs[2, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[2, kts:kte, jts:jte, its:ite])
-        
-        xlf3[kts:kte, jts:jte, its:ite] = xls - xl[kts:kte, jts:jte, its:ite]
-        xlwork2[kts:kte, jts:jte, its:ite] = -xls * (psdep[kts:kte, jts:jte, its:ite] + pgdep[kts:kte, jts:jte, its:ite] + 
-                 pidep[kts:kte, jts:jte, its:ite] + pigen[kts:kte, jts:jte, its:ite]) - xl[kts:kte, jts:jte, its:ite] * \
-                 prevp[kts:kte, jts:jte, its:ite] - xlf3[kts:kte, jts:jte, its:ite] * (piacr[kts:kte, jts:jte, its:ite] + 
-                 paacw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + pgacr[kts:kte, jts:jte, its:ite] + 
-                 psacr[kts:kte, jts:jte, its:ite])
-        
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite] - xlwork2[kts:kte, jts:jte, its:ite] / 
-                 cpm[kts:kte, jts:jte, its:ite] * dtcld, t[kts:kte, jts:jte, its:ite])
-        
-        condition = t[kts:kte, jts:jte, its:ite] > t0c
+        condition = warm_mask  #t[kts:kte, jts:jte, its:ite] > t0c
+        process_slice = (slice(kts, kte), slice(jts, jte), slice(its, ite))
+        praut_value = praut_cold
+        pracw_value = pracw_cold
+        paacw_value = paacw_cold
+        prevp_value = prevp_cold
+        pseml_value = pseml[process_slice].clone()
+        pgeml_value = pgeml[process_slice].clone()
+        pgacs_value = pgacs_cold
+        qci0_limit = qci[0][process_slice].clone()
+        qrs0_limit = qrs[0][process_slice].clone()
+        qrs1_limit = qrs[1][process_slice].clone()
+        qrs2_limit = qrs[2][process_slice].clone()
+
         # cloud water
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qci[0, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (praut[kts:kte, jts:jte, its:ite] + pracw[kts:kte, jts:jte, its:ite] + 
-                  paacw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qci0_limit)
+        source_current = (
+            praut_value + pracw_value + paacw_value + paacw_value
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        praut[kts:kte, jts:jte, its:ite] = torch.where(condition1, praut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praut[kts:kte, jts:jte, its:ite])
-        pracw[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracw[kts:kte, jts:jte, its:ite])
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition1, paacw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], paacw[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        praut_value = torch.where(condition1, praut_value * factor_current, praut_value)
+        pracw_value = torch.where(condition1, pracw_value * factor_current, pracw_value)
+        paacw_value = torch.where(condition1, paacw_value * factor_current, paacw_value)
+
         # rain
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qmin), qrs[0, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (-paacw[kts:kte, jts:jte, its:ite] - praut[kts:kte, jts:jte, its:ite] + 
-                                             pseml[kts:kte, jts:jte, its:ite] + pgeml[kts:kte, jts:jte, its:ite] - 
-                                             pracw[kts:kte, jts:jte, its:ite] - paacw[kts:kte, jts:jte, its:ite] -
-                                             prevp[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qmin), qrs0_limit)
+        source_current = (
+            -paacw_value - praut_value + pseml_value + pgeml_value
+            - pracw_value - paacw_value - prevp_value
+        ) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        praut[kts:kte, jts:jte, its:ite] = torch.where(condition1, praut[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], praut[kts:kte, jts:jte, its:ite])
-        prevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, prevp[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], prevp[kts:kte, jts:jte, its:ite])
-        pracw[kts:kte, jts:jte, its:ite] = torch.where(condition1, pracw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pracw[kts:kte, jts:jte, its:ite])
-        paacw[kts:kte, jts:jte, its:ite] = torch.where(condition1, paacw[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], paacw[kts:kte, jts:jte, its:ite])
-        pseml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pseml[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pseml[kts:kte, jts:jte, its:ite])
-        pgeml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgeml[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgeml[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        praut_value = torch.where(condition1, praut_value * factor_current, praut_value)
+        prevp_value = torch.where(condition1, prevp_value * factor_current, prevp_value)
+        pracw_value = torch.where(condition1, pracw_value * factor_current, pracw_value)
+        paacw_value = torch.where(condition1, paacw_value * factor_current, paacw_value)
+        pseml_value = torch.where(condition1, pseml_value * factor_current, pseml_value)
+        pgeml_value = torch.where(condition1, pgeml_value * factor_current, pgeml_value)
+
         # snow
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qcrmin), qrs[1, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = (pgacs[kts:kte, jts:jte, its:ite] - pseml[kts:kte, jts:jte, its:ite] - 
-                                             psevp[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qcrmin), qrs1_limit)
+        source_current = (pgacs_value - pseml_value - psevp_value) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        pgacs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacs[kts:kte, jts:jte, its:ite])
-        psevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, psevp[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], psevp[kts:kte, jts:jte, its:ite])
-        pseml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pseml[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pseml[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        pgacs_value = torch.where(condition1, pgacs_value * factor_current, pgacs_value)
+        psevp_value = torch.where(condition1, psevp_value * factor_current, psevp_value)
+        pseml_value = torch.where(condition1, pseml_value * factor_current, pseml_value)
+
         # graupel
-        value[kts:kte, jts:jte, its:ite] = torch.maximum(torch.tensor(qcrmin), qrs[2, kts:kte, jts:jte, its:ite])
-        source[kts:kte, jts:jte, its:ite] = -(pgacs[kts:kte, jts:jte, its:ite] + pgevp[kts:kte, jts:jte, its:ite] + 
-                                              pgeml[kts:kte, jts:jte, its:ite]) * dtcld
-        condition1 = source[kts:kte, jts:jte, its:ite] > value[kts:kte, jts:jte, its:ite]
+        value_current = torch.maximum(torch.tensor(qcrmin), qrs2_limit)
+        source_current = -(pgacs_value + pgevp_value + pgeml_value) * dtcld
+        condition1 = source_current > value_current
         condition1 = condition1 & condition
-        factor[kts:kte, jts:jte, its:ite] = value[kts:kte, jts:jte, its:ite] / source[kts:kte, jts:jte, its:ite]
-        pgacs[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgacs[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgacs[kts:kte, jts:jte, its:ite])
-        pgevp[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgevp[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgevp[kts:kte, jts:jte, its:ite])
-        pgeml[kts:kte, jts:jte, its:ite] = torch.where(condition1, pgeml[kts:kte, jts:jte, its:ite] * factor[kts:kte, jts:jte, its:ite], pgeml[kts:kte, jts:jte, its:ite])
-        
-        work2[kts:kte, jts:jte, its:ite] = torch.where(condition, -(prevp[kts:kte, jts:jte, its:ite] + psevp[kts:kte, jts:jte, its:ite] + 
-                            pgevp[kts:kte, jts:jte, its:ite]), work2[kts:kte, jts:jte, its:ite])
-        # update
-        q[kts:kte, jts:jte, its:ite] = torch.where(condition, q[kts:kte, jts:jte, its:ite] + 
-                 work2[kts:kte, jts:jte, its:ite] * dtcld, q[kts:kte, jts:jte, its:ite])
+        safe_source = torch.where(
+            condition1, source_current, torch.ones_like(source_current)
+        )
+        factor_current = value_current / safe_source
+        pgacs_value = torch.where(condition1, pgacs_value * factor_current, pgacs_value)
+        pgevp_value = torch.where(condition1, pgevp_value * factor_current, pgevp_value)
+        pgeml_value = torch.where(condition1, pgeml_value * factor_current, pgeml_value)
+
+        warm_vapor_tendency = -(prevp_value + psevp_value + pgevp_value)
+        q_before_warm = q[process_slice].clone()
+        q_after_warm = torch.where(
+            condition,
+            q_before_warm + warm_vapor_tendency * dtcld,
+            q_before_warm,
+        )
         #print("in wsm q update 2:", q[2,160,12], prevp[2,160,12], psevp[2,160,12], pgevp[2,160,12])
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qci[0, kts:kte, jts:jte, its:ite] - (praut[kts:kte, jts:jte, its:ite] + 
-                 pracw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qci[0, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qci[0, kts:kte, jts:jte, its:ite])
+        qci0_before_warm = qci[0][process_slice].clone()
+        qci0_after_warm = torch.where(
+            condition,
+            torch.clamp_min(
+                qci0_before_warm
+                - (praut_value + pracw_value + paacw_value + paacw_value) * dtcld,
+                0.0,
+            ),
+            qci0_before_warm,
+        )
         
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[0, kts:kte, jts:jte, its:ite] + (praut[kts:kte, jts:jte, its:ite] + 
-                 pracw[kts:kte, jts:jte, its:ite] + prevp[kts:kte, jts:jte, its:ite] + paacw[kts:kte, jts:jte, its:ite] + 
-                 paacw[kts:kte, jts:jte, its:ite] - pseml[kts:kte, jts:jte, its:ite] - pgeml[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
+        qrs0_before_warm = qrs[0][process_slice].clone()
+        qrs0_after_warm = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs0_before_warm
+                + (
+                    praut_value + pracw_value + prevp_value
+                    + paacw_value + paacw_value - pseml_value - pgeml_value
+                ) * dtcld,
+                0.0,
+            ),
+            qrs0_before_warm,
+        )
         
-        qrs[0, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[0, kts:kte, jts:jte, its:ite])
+        qrs1_before_warm = qrs[1][process_slice].clone()
+        qrs1_after_warm = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs1_before_warm
+                + (psevp_value - pgacs_value + pseml_value) * dtcld,
+                0.0,
+            ),
+            qrs1_before_warm,
+        )
         
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[1, kts:kte, jts:jte, its:ite] + (psevp[kts:kte, jts:jte, its:ite] - 
-                 pgacs[kts:kte, jts:jte, its:ite] + pseml[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qrs[1, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[1, kts:kte, jts:jte, its:ite])
+        qrs2_before_warm = qrs[2][process_slice].clone()
+        qrs2_after_warm = torch.where(
+            condition,
+            torch.clamp_min(
+                qrs2_before_warm
+                + (pgacs_value + pgevp_value + pgeml_value) * dtcld,
+                0.0,
+            ),
+            qrs2_before_warm,
+        )
+
+        q_next = q.clone()
+        qci_next = qci.clone()
+        qrs_next = qrs.clone()
+        q_next[process_slice] = q_after_warm
+        qci_next[(0,) + process_slice] = qci0_after_warm
+        qrs_next[(0,) + process_slice] = qrs0_after_warm
+        qrs_next[(1,) + process_slice] = qrs1_after_warm
+        qrs_next[(2,) + process_slice] = qrs2_after_warm
+        q, qci, qrs = q_next, qci_next, qrs_next
         
-        worktmp[kts:kte, jts:jte, its:ite] = torch.maximum(qrs[2, kts:kte, jts:jte, its:ite] + (pgacs[kts:kte, jts:jte, its:ite] + 
-                 pgevp[kts:kte, jts:jte, its:ite] + pgeml[kts:kte, jts:jte, its:ite]) * dtcld, torch.tensor(0.))
-        qrs[2, kts:kte, jts:jte, its:ite] = torch.where(condition, worktmp[kts:kte, jts:jte, its:ite], qrs[2, kts:kte, jts:jte, its:ite])
-        
-        xlf3[kts:kte, jts:jte, its:ite] = xls - xl[kts:kte, jts:jte, its:ite]
-        xlwork2[kts:kte, jts:jte, its:ite] = - xl[kts:kte, jts:jte, its:ite] * (prevp[kts:kte, jts:jte, its:ite] + 
-                 psevp[kts:kte, jts:jte, its:ite] + pgevp[kts:kte, jts:jte, its:ite]) - xlf3[kts:kte, jts:jte, its:ite] * (
-                 pseml[kts:kte, jts:jte, its:ite] + pgeml[kts:kte, jts:jte, its:ite])
-        
-        t[kts:kte, jts:jte, its:ite] = torch.where(condition, t[kts:kte, jts:jte, its:ite] - xlwork2[kts:kte, jts:jte, its:ite] / 
-                 cpm[kts:kte, jts:jte, its:ite] * dtcld, t[kts:kte, jts:jte, its:ite])
+        xlf3_current = xls - xl[process_slice].clone()
+        xlwork2_current = -xl[process_slice].clone() * (
+            prevp_value + psevp_value + pgevp_value
+        ) - xlf3_current * (pseml_value + pgeml_value)
+        t_before_warm = t[process_slice].clone()
+        t_after_warm = torch.where(
+            condition,
+            t_before_warm
+            - xlwork2_current / cpm[process_slice].clone() * dtcld,
+            t_before_warm,
+        )
+        t_next = t.clone()
+        t_next[process_slice] = t_after_warm
+        t = t_next
         
         # Inline expansion for fpvs
         hsub = xls
@@ -1151,48 +1570,68 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
         xai=-dldti/rv
         xbi=xai+hsub/(rv*ttp)
         
-        tr[kts:kte, jts:jte, its:ite] = ttp / t[kts:kte, jts:jte, its:ite]
-        qstmp[0, kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xa) * torch.exp(xb * (1. - tr[kts:kte, jts:jte, its:ite]))
-        qstmp[0, kts:kte, jts:jte, its:ite] = torch.minimum(qstmp[0,kts:kte, jts:jte, its:ite] , 
-                                                         0.99 * p[kts:kte, jts:jte, its:ite])
-        qstmp[0, kts:kte, jts:jte, its:ite] = ep2 * qstmp[0, kts:kte, jts:jte, its:ite] / \
-              (p[kts:kte, jts:jte, its:ite] - qstmp[0, kts:kte, jts:jte, its:ite])
-        qstmp[0, kts:kte, jts:jte, its:ite] = torch.maximum(qstmp[0, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
+        t_for_cond = t[state_slice].clone()
+        p_for_cond = p[state_slice]
+        tr_cond = ttp / t_for_cond
+        qstmp_liquid_cond = psat * torch.exp(torch.log(tr_cond) * xa) * torch.exp(
+            xb * (1. - tr_cond)
+        )
+        qstmp_liquid_cond = torch.minimum(qstmp_liquid_cond, 0.99 * p_for_cond)
+        qstmp_liquid_cond = ep2 * qstmp_liquid_cond / (
+            p_for_cond - qstmp_liquid_cond
+        )
+        qstmp_liquid_cond = torch.maximum(
+            qstmp_liquid_cond, torch.tensor(qmin)
+        )
         #rh[0, kts:kte, jts:jte, its:ite] = torch.maximum(q[kts:kte, jts:jte, its:ite] / 
         #                                                 qstmp[0, kts:kte, jts:jte, its:ite], qmin)
-        wsmtmp0[kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xai) * torch.exp(xbi * (1. - tr[kts:kte, jts:jte, its:ite]))
-        wsmtmp1[kts:kte, jts:jte, its:ite] = psat * torch.exp(torch.log(tr[kts:kte, jts:jte, its:ite]) * 
-                        xa) * torch.exp(xb * (1. - tr[kts:kte, jts:jte, its:ite]))
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.where(t[kts:kte, jts:jte, its:ite] < ttp, 
-                        wsmtmp0[kts:kte, jts:jte, its:ite], wsmtmp1[kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.minimum(qstmp[1, kts:kte, jts:jte, its:ite], 
-                                                         0.99 * p[kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] =  ep2 * qstmp[1, kts:kte, jts:jte, its:ite] / \
-              (p[kts:kte, jts:jte, its:ite] - qstmp[1, kts:kte, jts:jte, its:ite])
-        qstmp[1, kts:kte, jts:jte, its:ite] = torch.maximum(qstmp[1, kts:kte, jts:jte, its:ite], torch.tensor(qmin))
+        ice_sat_cond = psat * torch.exp(torch.log(tr_cond) * xai) * torch.exp(
+            xbi * (1. - tr_cond)
+        )
+        water_sat_cond = psat * torch.exp(torch.log(tr_cond) * xa) * torch.exp(
+            xb * (1. - tr_cond)
+        )
+        qstmp_mixed_cond = torch.where(
+            t_for_cond < ttp, ice_sat_cond, water_sat_cond
+        )
+        qstmp_mixed_cond = torch.minimum(qstmp_mixed_cond, 0.99 * p_for_cond)
+        qstmp_mixed_cond = ep2 * qstmp_mixed_cond / (
+            p_for_cond - qstmp_mixed_cond
+        )
+        qstmp_mixed_cond = torch.maximum(qstmp_mixed_cond, torch.tensor(qmin))
         
         # pcond
-        work1[0, kts:kte, jts:jte, its:ite] = conden(t[kts:kte, jts:jte, its:ite], 
-                        q[kts:kte, jts:jte, its:ite], qstmp[0, kts:kte, jts:jte, its:ite], 
+        t_before_cond = t_for_cond
+        q_before_cond = q[state_slice].clone()
+        qc_before_cond = qci[(0,) + state_slice].clone()
+        work1_cond = conden(t_before_cond,
+                        q_before_cond, qstmp_liquid_cond,
                         xl[kts:kte, jts:jte, its:ite], cpm[kts:kte, jts:jte, its:ite])
-        work2[kts:kte, jts:jte, its:ite] = qci[0, kts:kte, jts:jte, its:ite] + work1[0, kts:kte, jts:jte, its:ite]
-        pcond[kts:kte, jts:jte, its:ite] = torch.minimum(torch.maximum(work1[0, kts:kte, jts:jte, its:ite] / dtcld, torch.tensor(0.)), 
-                                                         torch.maximum(q[kts:kte, jts:jte, its:ite], torch.tensor(0.)) / dtcld)
+        work1[(0,) + state_slice] = work1_cond
+        work2[state_slice] = qc_before_cond + work1_cond
+        pcond_value = torch.minimum(
+            torch.maximum(work1_cond / dtcld, torch.tensor(0.)),
+            torch.maximum(q_before_cond, torch.tensor(0.)) / dtcld,
+        )
         
-        condition = qci[0, kts:kte, jts:jte, its:ite] > 0. 
-        condition1 = work1[0, kts:kte, jts:jte, its:ite] < 0.
+        condition = qc_before_cond > 0.
+        condition1 = work1_cond < 0.
         condition = condition1 & condition
         
-        pcond[kts:kte, jts:jte, its:ite] = torch.where(condition, torch.maximum(work1[0, kts:kte, jts:jte, its:ite], 
-                        -qci[0, kts:kte, jts:jte, its:ite]) / dtcld, pcond[kts:kte, jts:jte, its:ite])
+        pcond_value = torch.where(
+            condition,
+            torch.maximum(work1_cond, -qc_before_cond) / dtcld,
+            pcond_value,
+        )
+        pcond[state_slice] = pcond_value
         
-        q[kts:kte, jts:jte, its:ite] = q[kts:kte, jts:jte, its:ite] - pcond[kts:kte, jts:jte, its:ite] * dtcld
+        q[state_slice] = q_before_cond - pcond_value * dtcld
         #print("in wsm q update 3:", q[2,160,12],pcond[2,160,12])
-        qci[0, kts:kte, jts:jte, its:ite] = torch.maximum(qci[0, kts:kte, jts:jte, its:ite] + pcond[kts:kte, jts:jte, its:ite] * dtcld, torch.tensor(0.))
+        qci[(0,) + state_slice] = torch.maximum(
+            qc_before_cond + pcond_value * dtcld, torch.tensor(0.)
+        )
         
-        t[kts:kte, jts:jte, its:ite] = t[kts:kte, jts:jte, its:ite] + pcond[kts:kte, jts:jte, its:ite] * xl[kts:kte, jts:jte, its:ite] / \
+        t[state_slice] = t_before_cond + pcond_value * xl[kts:kte, jts:jte, its:ite] / \
                         cpm[kts:kte, jts:jte, its:ite] * dtcld
         
         # padding for small values
@@ -1213,8 +1652,8 @@ def wsm6(th, q, qc, qr, qi, qs, qg                         \
     
     return th, q, qc, qr, qi, qs, qg, rain, rainncv, snow, snowncv, graupel, graupelncv, sr, refl_10cm
 
-def nislfv_rain_plm(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter):
-    
+def nislfv_rain_plm(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter,jts,jte):
+    nzall, nyall, nxall = denl.shape
     allold = torch.zeros((nyall,nxall)).to(device)
     wd = torch.zeros((nzall,nyall,nxall)).to(device)
     tmp = torch.zeros((nzall,nyall,nxall)).to(device)
@@ -1263,48 +1702,70 @@ def nislfv_rain_plm(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter):
     if iter == 0:
         n = 0
     while n<= iter+1:
+        ww_for_interp = ww.clone()
         # 2nd order interpolation
-        wi[0, jts:jte, its:ite] = ww[0, jts:jte, its:ite] + 0.0
-        wi[km, jts:jte, its:ite] = ww[km-1, jts:jte, its:ite] + 0.0
+        wi[0, jts:jte, its:ite] = ww_for_interp[0, jts:jte, its:ite] + 0.0
+        wi[km, jts:jte, its:ite] = ww_for_interp[km-1, jts:jte, its:ite] + 0.0
         for k in range(1,km):
-            wi[k ,jts:jte, its:ite] = (ww[k, jts:jte, its:ite] * dz[k-1, jts:jte, its:ite] + 
-                                        ww[k-1, jts:jte, its:ite] * dz[k, jts:jte, its:ite]) / \
-                                       (dz[k-1, jts:jte, its:ite] + dz[k, jts:jte, its:ite])
+            dz_pair = (dz[k-1, jts:jte, its:ite]
+                       + dz[k, jts:jte, its:ite])
+            safe_dz_pair = torch.where(
+                torch.abs(dz_pair) > 1.0e-12, dz_pair,
+                torch.ones_like(dz_pair))
+            wi[k ,jts:jte, its:ite] = (ww_for_interp[k, jts:jte, its:ite] * dz[k-1, jts:jte, its:ite] + 
+                                        ww_for_interp[k-1, jts:jte, its:ite] * dz[k, jts:jte, its:ite]) / \
+                                       safe_dz_pair
         # 3rd order interpolation
         fa1 = 9./16.
         fa2 = 1./16.
-        wi[0, jts:jte, its:ite] = ww[0, jts:jte, its:ite] + 0.0
-        wi[1, jts:jte, its:ite] = 0.5 * (ww[1, jts:jte, its:ite] + ww[0, jts:jte, its:ite])
+        wi[0, jts:jte, its:ite] = ww_for_interp[0, jts:jte, its:ite] + 0.0
+        wi[1, jts:jte, its:ite] = 0.5 * (ww_for_interp[1, jts:jte, its:ite] + ww_for_interp[0, jts:jte, its:ite])
         for k in range(2, km-1):
-            wi[k, jts:jte, its:ite] = fa1 * (ww[k, jts:jte, its:ite] + ww[k-1, jts:jte, its:ite]) - \
-                                       fa2 * (ww[k+1, jts:jte, its:ite] + ww[k-2, jts:jte, its:ite])
-        wi[km-1, jts:jte, its:ite] = 0.5 * (ww[km-1, jts:jte, its:ite] + ww[km-2, jts:jte, its:ite])
-        wi[km, jts:jte, its:ite] = ww[km-1, jts:jte, its:ite] + 0.0
+            wi[k, jts:jte, its:ite] = fa1 * (ww_for_interp[k, jts:jte, its:ite] + ww_for_interp[k-1, jts:jte, its:ite]) - \
+                                       fa2 * (ww_for_interp[k+1, jts:jte, its:ite] + ww_for_interp[k-2, jts:jte, its:ite])
+        wi[km-1, jts:jte, its:ite] = 0.5 * (ww_for_interp[km-1, jts:jte, its:ite] + ww_for_interp[km-2, jts:jte, its:ite])
+        wi[km, jts:jte, its:ite] = ww_for_interp[km-1, jts:jte, its:ite] + 0.0
         
-        wi[1:km, jts:jte, its:ite] = torch.where(ww[1:km, jts:jte, its:ite] == 0.0, 
-                ww[0:km-1, jts:jte, its:ite], wi[1:km, jts:jte, its:ite])
+        wi[1:km, jts:jte, its:ite] = torch.where(ww_for_interp[1:km, jts:jte, its:ite] == 0.0, 
+                ww_for_interp[0:km-1, jts:jte, its:ite], wi[1:km, jts:jte, its:ite])
         # diffusivity of wi
         #decfl[0:km, jts:jte, its:ite] = (wi[1:km+1, jts:jte, its:ite] - wi[0:km, jts:jte, its:ite]) * \
         #        dt / dz[0:km, jts:jte, its:ite]
         for k in range(km-1,-1,-1):
-            decfl[k, jts:jte, its:ite] = (wi[k+1, jts:jte, its:ite] - wi[k, jts:jte, its:ite]) * \
-                dt / dz[k, jts:jte, its:ite]
-            wi[k, jts:jte, its:ite] = torch.where(decfl[k, jts:jte, its:ite] > 0.05, 
-                wi[k+1, jts:jte, its:ite] - 0.05 * dz[k, jts:jte, its:ite] /dt, wi[k, jts:jte, its:ite])
+            wi_above = wi[k+1, jts:jte, its:ite].clone()
+            wi_here = wi[k, jts:jte, its:ite].clone()
+            dz_k = dz[k, jts:jte, its:ite]
+            valid_dz = torch.abs(dz_k) > 1.0e-12
+            safe_dz_k = torch.where(valid_dz, dz_k, torch.ones_like(dz_k))
+            courant = (wi_above - wi_here) * dt / safe_dz_k
+            decfl[k, jts:jte, its:ite] = torch.where(valid_dz, courant, 0.0)
+            wi[k, jts:jte, its:ite] = torch.where(
+                valid_dz & (courant > 0.05),
+                wi_above - 0.05 * dz_k / dt, wi_here)
         
         #
         za[0:km+1, jts:jte, its:ite] = zi[0:km+1, jts:jte, its:ite] - wi[0:km+1, jts:jte, its:ite] * dt
         dza[0:km, jts:jte, its:ite] = za[1:km+1, jts:jte, its:ite] - za[0:km, jts:jte, its:ite]
         dza[km, jts:jte, its:ite] = zi[km, jts:jte, its:ite] - za[km, jts:jte, its:ite]
         #
-        qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                dza[0:km, jts:jte, its:ite]
+        dza_active = dza[0:km, jts:jte, its:ite]
+        safe_dza = torch.where(
+            torch.abs(dza_active) > 1.0e-12, dza_active,
+            torch.ones_like(dza_active))
+        qa[0:km, jts:jte, its:ite] = (
+                qq[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         #print("in nislfv2:",qq[2,160,12],dza[2,160,12])
-        qr[0:km, jts:jte, its:ite] = qa[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
+        den_active = den[0:km, jts:jte, its:ite]
+        safe_den = torch.where(
+            torch.abs(den_active) > 1.0e-12, den_active,
+            torch.ones_like(den_active))
+        qr[0:km, jts:jte, its:ite] = (
+                qa[0:km, jts:jte, its:ite].clone() / safe_den)
         qa[km, jts:jte, its:ite] = 0.0
         
         if n <= iter:
-            tmp, tmp1, tmp2, tmp3, wa = slope_rain(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km)
+            tmp, tmp1, tmp2, tmp3, wa = slope_rain(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km, jts, jte)
             if n >= 2:
                 wa[0:km, jts:jte, its:ite] = 0.5 * (wa[0:km, jts:jte, its:ite] + was[0:km, jts:jte, its:ite])
             ww[kts:kte, jts:jte, its:ite] = 0.5 * (wd[kts:kte, jts:jte, its:ite] + wa[kts:kte, jts:jte, its:ite])
@@ -1350,12 +1811,21 @@ def nislfv_rain_plm(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter):
     max_low = torch.maximum(zi_low.unsqueeze(1), za_low.unsqueeze(0))      # 重叠区间的下限
     overlap = torch.maximum(torch.tensor(0.0), min_high - max_low)  # 重叠长度（非负）
     
-    qa[km-1,:,:] = 0.0
-    qa_by_overlap = qa[0:km,:,:].unsqueeze(0) * overlap
+    # Keep the reconstructed profile immutable once it has entered the
+    # autograd graph.  The top-level zero is part of the original sedimentation
+    # boundary treatment, but applying it to a snapshot avoids invalidating
+    # values saved by the interpolation operations above.
+    qa_for_accum = qa[0:km, :, :].clone()
+    qa_for_accum[km-1, :, :] = 0.0
+    qa_by_overlap = qa_for_accum.unsqueeze(0) * overlap
     qq_new = qa_by_overlap.sum(dim=1)
     #print("in nislfv rain",qq_new[2,160,12],dz[2,160,12],qa[2,160,12],overlap.shape, zi[:,160,12], za[:,160,12])
-    qq_new = qq_new[0:km,:,:] / dz[0:km,:,:]
-    qn[0:km, jts:jte, its:ite] = qq_new[0:km,jts:jte,its:ite] + 0.0
+    dz_active = dz[0:km, jts:jte, its:ite]
+    safe_dz = torch.where(
+        torch.abs(dz_active) > 1.0e-12, dz_active,
+        torch.ones_like(dz_active))
+    qq_new = qq_new[0:km, jts:jte, its:ite] / safe_dz
+    qn[0:km, jts:jte, its:ite] = qq_new + 0.0
     
     del min_high
     del max_low
@@ -1367,21 +1837,27 @@ def nislfv_rain_plm(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter):
         condition1 = za[k, jts:jte, its:ite] < 0.0 
         condition2 = za[k+1, jts:jte, its:ite] < 0.0
         condition1 = condition1 & condition2
-        precip[jts:jte, its:ite] = torch.where(condition1, precip[jts:jte, its:ite] + 
-                qa[k, jts:jte, its:ite] * dza[k, jts:jte, its:ite], precip[jts:jte, its:ite])
+        qa_k = torch.where(condition1, qa_for_accum[k, jts:jte, its:ite], 0.0)
+        dza_k = torch.where(condition1, dza[k, jts:jte, its:ite], 0.0)
+        precip[jts:jte, its:ite] = torch.where(
+                condition1, precip[jts:jte, its:ite] + qa_k * dza_k,
+                precip[jts:jte, its:ite])
         condition3 = za[k, jts:jte, its:ite] < 0.0 
         condition4 = za[k+1, jts:jte, its:ite] > 0.0
         condition3 = condition3 & condition4
-        precip[jts:jte, its:ite] = torch.where(condition3, precip[jts:jte, its:ite] + 
-                qa[k, jts:jte, its:ite] * (0.0 - za[k, jts:jte, its:ite]), precip[jts:jte, its:ite])
+        qa_k = torch.where(condition3, qa_for_accum[k, jts:jte, its:ite], 0.0)
+        fall_depth = torch.where(condition3, 0.0 - za[k, jts:jte, its:ite], 0.0)
+        precip[jts:jte, its:ite] = torch.where(
+                condition3, precip[jts:jte, its:ite] + qa_k * fall_depth,
+                precip[jts:jte, its:ite])
     condition = allold[jts:jte, its:ite] > 0.
     precip[jts:jte, its:ite] = torch.where(condition, precip[jts:jte, its:ite], 0.)
     condition_e = condition.repeat(nzall-1,1,1)
     rql[0:km, jts:jte, its:ite] = torch.where(condition_e, qn[0:km, jts:jte, its:ite], 0.)
     return precip, rql
 
-def nislfv_rain_plm6(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, precip2,dt,id,iter):
-    
+def nislfv_rain_plm6(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, precip2,dt,id,iter,jts,jte):
+    nzall, nyall, nxall = denl.shape
     allold = torch.zeros((nyall,nxall)).to(device)
     wd = torch.zeros((nzall,nyall,nxall)).to(device)
     tmp = torch.zeros((nzall,nyall,nxall)).to(device)
@@ -1442,60 +1918,97 @@ def nislfv_rain_plm6(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, precip2,dt,i
     if iter == 0:
         n = 0
     while n<= iter+1:
+        ww_for_interp = ww.clone()
         # 2nd order interpolation
-        wi[0, jts:jte, its:ite] = ww[0, jts:jte, its:ite] + 0.0
-        wi[km, jts:jte, its:ite] = ww[km-1, jts:jte, its:ite] + 0.0
+        wi[0, jts:jte, its:ite] = ww_for_interp[0, jts:jte, its:ite] + 0.0
+        wi[km, jts:jte, its:ite] = ww_for_interp[km-1, jts:jte, its:ite] + 0.0
         for k in range(1,km):
-            wi[k ,jts:jte, its:ite] = (ww[k, jts:jte, its:ite] * dz[k-1, jts:jte, its:ite] + 
-                                        ww[k-1, jts:jte, its:ite] * dz[k, jts:jte, its:ite]) / \
-                                       (dz[k-1, jts:jte, its:ite] + dz[k, jts:jte, its:ite])
+            dz_pair = (dz[k-1, jts:jte, its:ite]
+                       + dz[k, jts:jte, its:ite])
+            safe_dz_pair = torch.where(
+                torch.abs(dz_pair) > 1.0e-12, dz_pair,
+                torch.ones_like(dz_pair))
+            wi[k ,jts:jte, its:ite] = (ww_for_interp[k, jts:jte, its:ite] * dz[k-1, jts:jte, its:ite] + 
+                                        ww_for_interp[k-1, jts:jte, its:ite] * dz[k, jts:jte, its:ite]) / \
+                                       safe_dz_pair
         # 3rd order interpolation
         fa1 = 9./16.
         fa2 = 1./16.
-        wi[0, jts:jte, its:ite] = ww[0, jts:jte, its:ite] + 0.0
-        wi[1, jts:jte, its:ite] = 0.5 * (ww[1, jts:jte, its:ite] + ww[0, jts:jte, its:ite])
+        wi[0, jts:jte, its:ite] = ww_for_interp[0, jts:jte, its:ite] + 0.0
+        wi[1, jts:jte, its:ite] = 0.5 * (ww_for_interp[1, jts:jte, its:ite] + ww_for_interp[0, jts:jte, its:ite])
         for k in range(2, km-1):
-            wi[k, jts:jte, its:ite] = fa1 * (ww[k, jts:jte, its:ite] + ww[k-1, jts:jte, its:ite]) - \
-                                       fa2 * (ww[k+1, jts:jte, its:ite] + ww[k-2, jts:jte, its:ite])
-        wi[km-1, jts:jte, its:ite] = 0.5 * (ww[km-1, jts:jte, its:ite] + ww[km-2, jts:jte, its:ite])
-        wi[km, jts:jte, its:ite] = ww[km-1, jts:jte, its:ite] + 0.0
+            wi[k, jts:jte, its:ite] = fa1 * (ww_for_interp[k, jts:jte, its:ite] + ww_for_interp[k-1, jts:jte, its:ite]) - \
+                                       fa2 * (ww_for_interp[k+1, jts:jte, its:ite] + ww_for_interp[k-2, jts:jte, its:ite])
+        wi[km-1, jts:jte, its:ite] = 0.5 * (ww_for_interp[km-1, jts:jte, its:ite] + ww_for_interp[km-2, jts:jte, its:ite])
+        wi[km, jts:jte, its:ite] = ww_for_interp[km-1, jts:jte, its:ite] + 0.0
         
-        wi[1:km, jts:jte, its:ite] = torch.where(ww[1:km, jts:jte, its:ite] == 0.0, 
-                ww[0:km-1, jts:jte, its:ite], wi[1:km, jts:jte, its:ite])
+        wi[1:km, jts:jte, its:ite] = torch.where(ww_for_interp[1:km, jts:jte, its:ite] == 0.0, 
+                ww_for_interp[0:km-1, jts:jte, its:ite], wi[1:km, jts:jte, its:ite])
         # diffusivity of wi
         #decfl[0:km, jts:jte, its:ite] = (wi[1:km+1, jts:jte, its:ite] - wi[0:km, jts:jte, its:ite]) * \
         #        dt / dz[0:km, jts:jte, its:ite]
         for k in range(km-1,-1,-1):
-            decfl[k, jts:jte, its:ite] = (wi[k+1, jts:jte, its:ite] - wi[k, jts:jte, its:ite]) * \
-                dt / dz[k, jts:jte, its:ite]
-            wi[k, jts:jte, its:ite] = torch.where(decfl[k, jts:jte, its:ite] > 0.05, 
-                wi[k+1, jts:jte, its:ite] - 0.05 * dzl[k, jts:jte, its:ite] / dt, wi[k, jts:jte, its:ite])
+            wi_above = wi[k+1, jts:jte, its:ite].clone()
+            wi_here = wi[k, jts:jte, its:ite].clone()
+            dz_k = dz[k, jts:jte, its:ite]
+            valid_dz = torch.abs(dz_k) > 1.0e-12
+            safe_dz_k = torch.where(valid_dz, dz_k, torch.ones_like(dz_k))
+            courant = (wi_above - wi_here) * dt / safe_dz_k
+            decfl[k, jts:jte, its:ite] = torch.where(valid_dz, courant, 0.0)
+            wi[k, jts:jte, its:ite] = torch.where(
+                valid_dz & (courant > 0.05),
+                wi_above - 0.05 * dzl[k, jts:jte, its:ite] / dt,
+                wi_here)
         #
         za[0:km+1, jts:jte, its:ite] = zi[0:km+1, jts:jte, its:ite] - wi[0:km+1, jts:jte, its:ite] * dt
         dza[0:km, jts:jte, its:ite] = za[1:km+1, jts:jte, its:ite] - za[0:km, jts:jte, its:ite]
         dza[km, jts:jte, its:ite] = zi[km, jts:jte, its:ite] - za[km, jts:jte, its:ite]
         #
-        qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                                     dza[0:km, jts:jte, its:ite]
+        dza_active = dza[0:km, jts:jte, its:ite]
+        safe_dza = torch.where(
+            torch.abs(dza_active) > 1.0e-12, dza_active,
+            torch.ones_like(dza_active))
+        qa[0:km, jts:jte, its:ite] = (
+                qq[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         #qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] + 0.0
-        qr[0:km, jts:jte, its:ite] = qa[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
-        qa2[0:km, jts:jte, its:ite] = qq2[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                dza[0:km, jts:jte, its:ite]
+        den_active = den[0:km, jts:jte, its:ite]
+        safe_den = torch.where(
+            torch.abs(den_active) > 1.0e-12, den_active,
+            torch.ones_like(den_active))
+        qr[0:km, jts:jte, its:ite] = (
+                qa[0:km, jts:jte, its:ite].clone() / safe_den)
+        qa2[0:km, jts:jte, its:ite] = (
+                qq2[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         #qa2[0:km, jts:jte, its:ite] = qq2[0:km, jts:jte, its:ite] + 0.0
-        qr2[0:km, jts:jte, its:ite] = qa2[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
+        qr2[0:km, jts:jte, its:ite] = (
+                qa2[0:km, jts:jte, its:ite].clone() / safe_den)
         qa[km, jts:jte, its:ite] = 0.0
         qa2[km, jts:jte, its:ite] = 0.0
         
         if n <= iter:
-            tmp, tmp1, tmp2, tmp3, wa = slope_snow(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km)
-            tmp, tmp1, tmp2, tmp3, wa2 = slope_graup(qr2, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa2, its, ite, kts, km)
-            tmp[kts:kte, jts:jte, its:ite] = torch.maximum((qr[kts:kte, jts:jte, its:ite] + 
-                                                            qr2[kts:kte, jts:jte, its:ite]), torch.tensor(1.e-15))
-            condition = tmp[kts:kte, jts:jte, its:ite] > 1.e-15
-            wa[kts:kte, jts:jte, its:ite] = torch.where(condition, 
-                        (wa[kts:kte, jts:jte, its:ite] * qr[kts:kte, jts:jte, its:ite] + 
-                         wa2[kts:kte, jts:jte, its:ite] * qr2[kts:kte, jts:jte, its:ite]) / 
-                        tmp[kts:kte, jts:jte, its:ite], 0.)
+            tmp, tmp1, tmp2, tmp3, wa = slope_snow(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km, jts, jte)
+            tmp, tmp1, tmp2, tmp3, wa2 = slope_graup(qr2, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa2, its, ite, kts, km, jts, jte)
+            qr_snow = qr[kts:kte, jts:jte, its:ite].clone()
+            qr_graup = qr2[kts:kte, jts:jte, its:ite].clone()
+            snow_active = qr_snow > 1.0e-15
+            graup_active = qr_graup > 1.0e-15
+            wa_snow = torch.where(
+                snow_active, wa[kts:kte, jts:jte, its:ite].clone(), 0.0)
+            wa_graup = torch.where(
+                graup_active, wa2[kts:kte, jts:jte, its:ite].clone(), 0.0)
+            qr_snow = torch.where(snow_active, qr_snow, 0.0)
+            qr_graup = torch.where(graup_active, qr_graup, 0.0)
+            total_qr = qr_snow + qr_graup
+            condition = total_qr > 1.0e-15
+            safe_total_qr = torch.where(
+                condition, total_qr, torch.ones_like(total_qr))
+            combined_wa = (wa_snow * qr_snow + wa_graup * qr_graup) / safe_total_qr
+            tmp[kts:kte, jts:jte, its:ite] = torch.maximum(
+                total_qr, torch.tensor(1.e-15))
+            wa[kts:kte, jts:jte, its:ite] = torch.where(
+                condition, combined_wa, 0.0)
             if n >= 2:
                 wa[0:km, jts:jte, its:ite] = 0.5 * (wa[0:km, jts:jte, its:ite] + was[0:km, jts:jte, its:ite])
             ww[kts:kte, jts:jte, its:ite] = 0.5 * (wd[kts:kte, jts:jte, its:ite] + wa[kts:kte, jts:jte, its:ite])
@@ -1549,12 +2062,17 @@ def nislfv_rain_plm6(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, precip2,dt,i
         max_low = torch.maximum(zi_low.unsqueeze(1), za_low.unsqueeze(0))      # 重叠区间的下限
         overlap = torch.maximum(torch.tensor(0.0), min_high - max_low)  # 重叠长度（非负
         
-        qa[km-1,:,:] = 0.0
-        qa_by_overlap = qa[0:km,:,:].unsqueeze(0) * overlap
+        qa_for_accum = qa[0:km, :, :].clone()
+        qa_for_accum[km-1, :, :] = 0.0
+        qa_by_overlap = qa_for_accum.unsqueeze(0) * overlap
         qq_new = qa_by_overlap.sum(dim=1)
-        qq_new = qq_new[0:km,:,:] / dz[0:km,:,:]
+        dz_active = dz[0:km, jts:jte, its:ite]
+        safe_dz = torch.where(
+            torch.abs(dz_active) > 1.0e-12, dz_active,
+            torch.ones_like(dz_active))
+        qq_new = qq_new[0:km, jts:jte, its:ite] / safe_dz
         
-        qn[0:km, jts:jte, its:ite] = qq_new[0:km,jts:jte,its:ite] + 0.0
+        qn[0:km, jts:jte, its:ite] = qq_new + 0.0
         
         del min_high
         del max_low
@@ -1566,13 +2084,19 @@ def nislfv_rain_plm6(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, precip2,dt,i
             condition1 = za[k, jts:jte, its:ite] < 0.0 
             condition3 = za[k+1, jts:jte, its:ite] < 0.0
             condition1 = condition1 & condition3
-            precip[jts:jte, its:ite] = torch.where(condition1, precip[jts:jte, its:ite] + 
-                    qa[k, jts:jte, its:ite] * dza[k, jts:jte, its:ite], precip[jts:jte, its:ite])
+            qa_k = torch.where(condition1, qa_for_accum[k, jts:jte, its:ite], 0.0)
+            dza_k = torch.where(condition1, dza[k, jts:jte, its:ite], 0.0)
+            precip[jts:jte, its:ite] = torch.where(
+                    condition1, precip[jts:jte, its:ite] + qa_k * dza_k,
+                    precip[jts:jte, its:ite])
             condition2 = za[k, jts:jte, its:ite] < 0.0
             condition4 = za[k+1, jts:jte, its:ite] > 0.0
             condition2 = condition2 & condition4
-            precip[jts:jte, its:ite] = torch.where(condition2, precip[jts:jte, its:ite] + 
-                    qa[k, jts:jte, its:ite] * (0.0 - za[k, jts:jte, its:ite]), precip[jts:jte, its:ite])
+            qa_k = torch.where(condition2, qa_for_accum[k, jts:jte, its:ite], 0.0)
+            fall_depth = torch.where(condition2, 0.0 - za[k, jts:jte, its:ite], 0.0)
+            precip[jts:jte, its:ite] = torch.where(
+                    condition2, precip[jts:jte, its:ite] + qa_k * fall_depth,
+                    precip[jts:jte, its:ite])
         condition = allold[jts:jte, its:ite] > 0.
         condition_e = condition.repeat(nzall-1,1,1)
         if ist == 0:
@@ -1667,14 +2191,19 @@ def nislfv_rain_plm_oldver(km,denl,denfacl,tkl,dzl,wwl,rql,precip,dt,id,iter):
         dza[0:km, jts:jte, its:ite] = za[1:km+1, jts:jte, its:ite] - za[0:km, jts:jte, its:ite]
         dza[km, jts:jte, its:ite] = zi[km, jts:jte, its:ite] - za[km, jts:jte, its:ite]
         #
-        qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                dza[0:km, jts:jte, its:ite]
+        dza_active = dza[0:km, jts:jte, its:ite]
+        safe_dza = torch.where(
+            torch.abs(dza_active) > 1.0e-12, dza_active,
+            torch.ones_like(dza_active))
+        qa[0:km, jts:jte, its:ite] = (
+                qq[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         
         qr[0:km, jts:jte, its:ite] = qa[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
         qa[km, jts:jte, its:ite] = 0.0
         
         if n <= iter:
-            tmp, tmp1, tmp2, tmp3, wa = slope_rain(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km)
+            tmp, tmp1, tmp2, tmp3, wa = slope_rain(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km, jts, jte)
             if n >= 2:
                 wa[0:km, jts:jte, its:ite] = 0.5 * (wa[0:km, jts:jte, its:ite] + was[0:km, jts:jte, its:ite])
             ww[kts:kte, jts:jte, its:ite] = 0.5 * (wd[kts:kte, jts:jte, its:ite] + wa[kts:kte, jts:jte, its:ite])
@@ -1862,20 +2391,26 @@ def nislfv_rain_plm6_oldver(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, preci
         dza[0:km, jts:jte, its:ite] = za[1:km+1, jts:jte, its:ite] - za[0:km, jts:jte, its:ite]
         dza[km, jts:jte, its:ite] = zi[km, jts:jte, its:ite] - za[km, jts:jte, its:ite]
         #
-        qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                                     dza[0:km, jts:jte, its:ite]
+        dza_active = dza[0:km, jts:jte, its:ite]
+        safe_dza = torch.where(
+            torch.abs(dza_active) > 1.0e-12, dza_active,
+            torch.ones_like(dza_active))
+        qa[0:km, jts:jte, its:ite] = (
+                qq[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         #qa[0:km, jts:jte, its:ite] = qq[0:km, jts:jte, its:ite] + 0.0
         qr[0:km, jts:jte, its:ite] = qa[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
-        qa2[0:km, jts:jte, its:ite] = qq2[0:km, jts:jte, its:ite] * dz[0:km, jts:jte, its:ite] / \
-                dza[0:km, jts:jte, its:ite]
+        qa2[0:km, jts:jte, its:ite] = (
+                qq2[0:km, jts:jte, its:ite]
+                * dz[0:km, jts:jte, its:ite] / safe_dza)
         #qa2[0:km, jts:jte, its:ite] = qq2[0:km, jts:jte, its:ite] + 0.0
         qr2[0:km, jts:jte, its:ite] = qa2[0:km, jts:jte, its:ite] / den[0:km, jts:jte, its:ite]
         qa[km, jts:jte, its:ite] = 0.0
         qa2[km, jts:jte, its:ite] = 0.0
         
         if n <= iter:
-            tmp, tmp1, tmp2, tmp3, wa = slope_snow(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km)
-            tmp, tmp1, tmp2, tmp3, wa2 = slope_graup(qr2, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa2, its, ite, kts, km)
+            tmp, tmp1, tmp2, tmp3, wa = slope_snow(qr, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa, its, ite, kts, km, jts, jte)
+            tmp, tmp1, tmp2, tmp3, wa2 = slope_graup(qr2, den, denfac, tk, tmp, tmp1, tmp2, tmp3, wa2, its, ite, kts, km, jts, jte)
             tmp[kts:kte, jts:jte, its:ite] = torch.maximum((qr[kts:kte, jts:jte, its:ite] + 
                                                             qr2[kts:kte, jts:jte, its:ite]), torch.tensor(1.e-15))
             condition = tmp[kts:kte, jts:jte, its:ite] > 1.e-15
@@ -1986,25 +2521,51 @@ def nislfv_rain_plm6_oldver(km,denl,denfacl,tkl,dzl,wwl,rql,rql2, precip1, preci
     return precip1, precip2, rql, rql2
     
 def slope_rain(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
-                            vt,its,ite,kts,kte):
-    lamdar = lambda x, y: (pidn0r / (x * y)) ** 0.25
-    rslope[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rslopermax, 1./lamdar(qrs[kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite]))
-    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[kts:kte, jts:jte, its:ite] ** bvtr)
-    rslope2[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[kts:kte, jts:jte, its:ite] ** 2)
-    rslope3[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[kts:kte, jts:jte, its:ite] ** 3)
-    vt[kts:kte, jts:jte, its:ite] = pvtr * rslopeb[kts:kte, jts:jte, its:ite] * \
-                denfac[kts:kte, jts:jte, its:ite]
-    vt[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= 0.0, 
-                0.0, vt[kts:kte, jts:jte, its:ite])
+                            vt,its,ite,kts,kte,jts,jte):
+    qrs = qrs.clone()
+    den = den.clone()
+    denfac = denfac.clone()
+    rslope = rslope.clone()
+    rslopeb = rslopeb.clone()
+    rslope2 = rslope2.clone()
+    rslope3 = rslope3.clone()
+    vt = vt.clone()
+    q_active = qrs[kts:kte, jts:jte, its:ite]
+    den_active = den[kts:kte, jts:jte, its:ite]
+    hydro_mask = (q_active > qcrmin) & (den_active > 1.0e-12)
+    safe_q = torch.where(hydro_mask, q_active, torch.ones_like(q_active))
+    safe_den = torch.where(hydro_mask, den_active, torch.ones_like(den_active))
+    slope_value = 1.0 / (pidn0r / (safe_q * safe_den)) ** 0.25
+    rslope[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_value, rslopermax)
+    slope_active = rslope[kts:kte, jts:jte, its:ite].clone()
+    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** bvtr, rsloperbmax)
+    rslope2[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 2, rsloper2max)
+    rslope3[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 3, rsloper3max)
+    fall_mask = q_active > 0.0
+    safe_slopeb = torch.where(
+        fall_mask, rslopeb[kts:kte, jts:jte, its:ite].clone(), 0.0)
+    safe_denfac = torch.where(
+        fall_mask, denfac[kts:kte, jts:jte, its:ite], 0.0)
+    vt_value = pvtr * safe_slopeb * safe_denfac
+    vt[kts:kte, jts:jte, its:ite] = torch.where(fall_mask, vt_value, 0.0)
     return rslope, rslopeb, rslope2, rslope3, vt
 
 def slope_snow(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
-                            vt,its,ite,kts,kte):
-    lamdas = lambda x, y, z: (pidn0s * z  /  (x * y)) ** 0.25
+                            vt,its,ite,kts,kte,jts,jte):
+    qrs = qrs.clone()
+    den = den.clone()
+    denfac = denfac.clone()
+    t = t.clone()
+    rslope = rslope.clone()
+    rslopeb = rslopeb.clone()
+    rslope2 = rslope2.clone()
+    rslope3 = rslope3.clone()
+    vt = vt.clone()
+    nzall, nyall, nxall = qrs.shape
     supcol = torch.zeros((nzall,nyall,nxall)).to(device)
     n0sfac = torch.zeros((nzall,nyall,nxall)).to(device)
     
@@ -2012,44 +2573,81 @@ def slope_snow(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
     n0sfac[kts:kte, jts:jte, its:ite] = torch.maximum(torch.minimum(torch.exp
             (alpha * supcol[kts:kte, jts:jte, its:ite]), torch.tensor(n0smax/n0s)), torch.tensor(1.))
     
-    rslope[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rslopermax, 1./lamdas(qrs[kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite], 
-                                      n0sfac[kts:kte, jts:jte, its:ite]))
-    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[kts:kte, jts:jte, its:ite] ** bvts)
-    rslope2[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[kts:kte, jts:jte, its:ite] ** 2)
-    rslope3[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[kts:kte, jts:jte, its:ite] ** 3)
-    vt[kts:kte, jts:jte, its:ite] = pvts * rslopeb[kts:kte, jts:jte, its:ite] * \
-                denfac[kts:kte, jts:jte, its:ite]
-    vt[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= 0.0, 
-                0.0, vt[kts:kte, jts:jte, its:ite])
+    q_active = qrs[kts:kte, jts:jte, its:ite]
+    den_active = den[kts:kte, jts:jte, its:ite]
+    hydro_mask = (q_active > qcrmin) & (den_active > 1.0e-12)
+    safe_q = torch.where(hydro_mask, q_active, torch.ones_like(q_active))
+    safe_den = torch.where(hydro_mask, den_active, torch.ones_like(den_active))
+    safe_n0sfac = torch.where(
+        hydro_mask, n0sfac[kts:kte, jts:jte, its:ite], 1.0)
+    slope_value = 1.0 / (pidn0s * safe_n0sfac / (safe_q * safe_den)) ** 0.25
+    rslope[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_value, rslopermax)
+    slope_active = rslope[kts:kte, jts:jte, its:ite].clone()
+    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** bvts, rsloperbmax)
+    rslope2[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 2, rsloper2max)
+    rslope3[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 3, rsloper3max)
+    fall_mask = q_active > 0.0
+    safe_slopeb = torch.where(
+        fall_mask, rslopeb[kts:kte, jts:jte, its:ite].clone(), 0.0)
+    safe_denfac = torch.where(
+        fall_mask, denfac[kts:kte, jts:jte, its:ite], 0.0)
+    vt_value = pvts * safe_slopeb * safe_denfac
+    vt[kts:kte, jts:jte, its:ite] = torch.where(fall_mask, vt_value, 0.0)
     return rslope, rslopeb, rslope2, rslope3, vt
 
 def slope_graup(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
-                            vt,its,ite,kts,kte):
-    lamdag = lambda x, y: (pidn0g / (x * y)) ** 0.25
-    
-    rslope[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rslopermax, 1./lamdag(qrs[kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite]))
-    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[kts:kte, jts:jte, its:ite] ** bvtg)
-    rslope2[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[kts:kte, jts:jte, its:ite] ** 2)
-    rslope3[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[kts:kte, jts:jte, its:ite] ** 3)
-    vt[kts:kte, jts:jte, its:ite] = pvtg * rslopeb[kts:kte, jts:jte, its:ite] * \
-                denfac[kts:kte, jts:jte, its:ite]
-    vt[kts:kte, jts:jte, its:ite] = torch.where(qrs[kts:kte, jts:jte, its:ite] <= 0.0, 
-                0.0, vt[kts:kte, jts:jte, its:ite])
+                            vt,its,ite,kts,kte,jts,jte):
+    qrs = qrs.clone()
+    den = den.clone()
+    denfac = denfac.clone()
+    rslope = rslope.clone()
+    rslopeb = rslopeb.clone()
+    rslope2 = rslope2.clone()
+    rslope3 = rslope3.clone()
+    vt = vt.clone()
+    q_active = qrs[kts:kte, jts:jte, its:ite]
+    den_active = den[kts:kte, jts:jte, its:ite]
+    hydro_mask = (q_active > qcrmin) & (den_active > 1.0e-12)
+    safe_q = torch.where(hydro_mask, q_active, torch.ones_like(q_active))
+    safe_den = torch.where(hydro_mask, den_active, torch.ones_like(den_active))
+    slope_value = 1.0 / (pidn0g / (safe_q * safe_den)) ** 0.25
+    rslope[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_value, rslopermax)
+    slope_active = rslope[kts:kte, jts:jte, its:ite].clone()
+    rslopeb[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** bvtg, rsloperbmax)
+    rslope2[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 2, rsloper2max)
+    rslope3[kts:kte, jts:jte, its:ite] = torch.where(
+        hydro_mask, slope_active ** 3, rsloper3max)
+    fall_mask = q_active > 0.0
+    safe_slopeb = torch.where(
+        fall_mask, rslopeb[kts:kte, jts:jte, its:ite].clone(), 0.0)
+    safe_denfac = torch.where(
+        fall_mask, denfac[kts:kte, jts:jte, its:ite], 0.0)
+    vt_value = pvtg * safe_slopeb * safe_denfac
+    vt[kts:kte, jts:jte, its:ite] = torch.where(fall_mask, vt_value, 0.0)
     return rslope, rslopeb, rslope2, rslope3, vt
 
 def slope_wsm6(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
-                            vt,its,ite,kts,kte):
-    lamdar = lambda x, y: (pidn0r / (x * y)) ** 0.25
-    lamdas = lambda x, y, z: (pidn0s * z / (x * y)) ** 0.25
-    lamdag = lambda x, y: (pidn0g / (x * y)) ** 0.25
+                            vt,its,ite,kts,kte,jts,jte):
+    _, nzall, nyall, nxall = qrs.shape
+    qrs = qrs.clone()
+    den = den.clone()
+    denfac = denfac.clone()
+    t = t.clone()
+    rslope = rslope.clone()
+    rslopeb = rslopeb.clone()
+    rslope2 = rslope2.clone()
+    rslope3 = rslope3.clone()
+    vt = vt.clone()
+    lamdar = lambda x, y: (pidn0r / (torch.clamp_min(x, qcrmin) * y)) ** 0.25
+    lamdas = lambda x, y, z: (pidn0s * z / (torch.clamp_min(x, qcrmin) * y)) ** 0.25
+    lamdag = lambda x, y: (pidn0g / (torch.clamp_min(x, qcrmin) * y)) ** 0.25
     
     #mpcol = torch.zeros((nzall,nyall,nxall)).to(device)
     supcol = torch.zeros((nzall,nyall,nxall)).to(device)
@@ -2062,30 +2660,30 @@ def slope_wsm6(qrs,den,denfac,t,rslope,rslopeb,rslope2,rslope3,   \
     rslope[0, kts:kte, jts:jte, its:ite] = torch.where(qrs[0, kts:kte, jts:jte, its:ite] <= qcrmin, 
                 rslopermax, 1./lamdar(qrs[0, kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite]))
     rslopeb[0, kts:kte, jts:jte, its:ite] = torch.where(qrs[0, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[0, kts:kte, jts:jte, its:ite] ** bvtr)
+                rsloperbmax, rslope[0, kts:kte, jts:jte, its:ite].clone() ** bvtr)
     rslope2[0, kts:kte, jts:jte, its:ite] = torch.where(qrs[0, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[0, kts:kte, jts:jte, its:ite] ** 2)
+                rsloper2max, rslope[0, kts:kte, jts:jte, its:ite].clone() ** 2)
     rslope3[0, kts:kte, jts:jte, its:ite] = torch.where(qrs[0, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[0, kts:kte, jts:jte, its:ite] ** 3)
+                rsloper3max, rslope[0, kts:kte, jts:jte, its:ite].clone() ** 3)
     
     rslope[1, kts:kte, jts:jte, its:ite] = torch.where(qrs[1, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rslopermax, 1./lamdas(qrs[1, kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite],
+                rslopesmax, 1./lamdas(qrs[1, kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite],
                 n0sfac[kts:kte, jts:jte, its:ite]))
     rslopeb[1, kts:kte, jts:jte, its:ite] = torch.where(qrs[1, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[1, kts:kte, jts:jte, its:ite] ** bvts)
+                rslopesbmax, rslope[1, kts:kte, jts:jte, its:ite].clone() ** bvts)
     rslope2[1, kts:kte, jts:jte, its:ite] = torch.where(qrs[1, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[1, kts:kte, jts:jte, its:ite] ** 2)
+                rslopes2max, rslope[1, kts:kte, jts:jte, its:ite].clone() ** 2)
     rslope3[1, kts:kte, jts:jte, its:ite] = torch.where(qrs[1, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[1, kts:kte, jts:jte, its:ite] ** 3)
+                rslopes3max, rslope[1, kts:kte, jts:jte, its:ite].clone() ** 3)
     
     rslope[2, kts:kte, jts:jte, its:ite] = torch.where(qrs[2, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rslopermax, 1./lamdag(qrs[2, kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite]))
+                rslopegmax, 1./lamdag(qrs[2, kts:kte, jts:jte, its:ite], den[kts:kte, jts:jte, its:ite]))
     rslopeb[2, kts:kte, jts:jte, its:ite] = torch.where(qrs[2, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloperbmax, rslope[2, kts:kte, jts:jte, its:ite] ** bvtg)
+                rslopegbmax, rslope[2, kts:kte, jts:jte, its:ite].clone() ** bvtg)
     rslope2[2, kts:kte, jts:jte, its:ite] = torch.where(qrs[2, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper2max, rslope[2, kts:kte, jts:jte, its:ite] ** 2)
+                rslopeg2max, rslope[2, kts:kte, jts:jte, its:ite].clone() ** 2)
     rslope3[2, kts:kte, jts:jte, its:ite] = torch.where(qrs[2, kts:kte, jts:jte, its:ite] <= qcrmin, 
-                rsloper3max, rslope[2, kts:kte, jts:jte, its:ite] ** 3)
+                rslopeg3max, rslope[2, kts:kte, jts:jte, its:ite].clone() ** 3)
     
     vt[0, kts:kte, jts:jte, its:ite] = pvtr * rslopeb[0, kts:kte, jts:jte, its:ite] * \
                 denfac[kts:kte, jts:jte, its:ite]
